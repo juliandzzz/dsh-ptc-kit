@@ -1,0 +1,5 @@
+node_modules/
+lib/
+crates/ptc-kit/target/
+*.tsbuildinfo
+.DS_Store

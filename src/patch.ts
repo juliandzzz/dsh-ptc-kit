@@ -1,0 +1,474 @@
+import type { Context } from "@deepseek-ai/cordis";
+import { FsError } from "@deepseek-ai/dsh-fs";
+import type { FsInfo, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
+import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
+import type { GenericCallView } from "@deepseek-ai/dsh-tools";
+import { runKitJson, sessionCwd } from "./kit.js";
+import { PatchSandboxController } from "./sandbox.js";
+import type { FsEscalationArgs } from "./sandbox.js";
+
+type PatchOp =
+  | { symbol: string; lines: string[] }
+  | { beforeSymbol: string; lines: string[] }
+  | { afterSymbol: string; lines: string[] }
+  | { from: string; to?: string; lines: string[] }
+  | { before: string; lines: string[] }
+  | { after: string; lines: string[] }
+  | { in?: string; find: string; replace: string; all?: boolean };
+
+interface FileEditsSpec {
+  path: string;
+  edits: PatchOp[];
+}
+
+interface PatchArgs extends FsEscalationArgs {
+  files: FileEditsSpec[];
+}
+
+interface KitEditSummary {
+  oldRange: string;
+  newRange: string;
+  removed: number;
+  added: number;
+  delta: number;
+  skipped?: boolean;
+}
+
+interface KitSyntaxWarning {
+  before: number;
+  after: number;
+  lines: number[];
+}
+
+interface KitFileStageSummary {
+  path: string;
+  applied: number;
+  skipped: number;
+  totalLines?: number;
+  netDelta: number;
+  syntaxWarning?: KitSyntaxWarning;
+  afterContent?: string;
+  edits: KitEditSummary[];
+}
+
+interface KitStageResponse {
+  ok: boolean;
+  skipped: boolean;
+  files: KitFileStageSummary[];
+  error?: string;
+}
+
+const REF_RE = /^[1-9]\d*#[0-9a-fA-F]{3}$/;
+
+const PATCH_OP_SCHEMA = {
+  oneOf: [
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description:
+        "Replace or delete (lines: []) a symbol span cleanly including attributes and doc comments.",
+      properties: {
+        symbol: {
+          type: "string" as const,
+          required: true as const,
+          description:
+            'Exact symbol or qualifiedName from outline (e.g. "Class.method" in TS/Py, "Engine::run" in Rust).',
+        },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+          description: "Replacement lines (empty array deletes the symbol).",
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Insert lines immediately before a symbol.",
+      properties: {
+        beforeSymbol: { type: "string" as const, required: true as const },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Insert lines immediately after a symbol.",
+      properties: {
+        afterSymbol: { type: "string" as const, required: true as const },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Replace or delete (lines: []) a verified 1-based inclusive line#hash span.",
+      properties: {
+        from: {
+          type: "string" as const,
+          required: true as const,
+          description: 'Start ref "line#hash" (e.g. "42#a7f").',
+        },
+        to: {
+          type: "string" as const,
+          description: 'Inclusive end ref "line#hash". Omit for a single line.',
+        },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Insert lines immediately before a verified line#hash ref.",
+      properties: {
+        before: {
+          type: "string" as const,
+          required: true as const,
+          description: 'Anchor ref "line#hash".',
+        },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Insert lines immediately after a verified line#hash ref.",
+      properties: {
+        after: {
+          type: "string" as const,
+          required: true as const,
+          description: 'Anchor ref "line#hash".',
+        },
+        lines: {
+          type: "array" as const,
+          required: true as const,
+          items: { type: "string" as const },
+        },
+      },
+    },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description: "Literal find/replace, optionally scoped inside a symbol.",
+      properties: {
+        in: {
+          type: "string" as const,
+          description: "Optional symbol name to scope the search to.",
+        },
+        find: {
+          type: "string" as const,
+          required: true as const,
+          description: "Exact literal text to replace.",
+        },
+        replace: {
+          type: "string" as const,
+          required: true as const,
+          description: "Replacement text.",
+        },
+        all: {
+          type: "boolean" as const,
+          description: "Replace all matches instead of requiring uniqueness. Default false.",
+        },
+      },
+    },
+  ] as const,
+};
+
+function serializeOp(op: PatchOp, label: string): Record<string, unknown> {
+  if ("symbol" in op) {
+    if (op.symbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.symbol must be non-empty`]);
+    return { mode: "symbol", symbol: op.symbol, lines: op.lines };
+  }
+  if ("beforeSymbol" in op) {
+    if (op.beforeSymbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.beforeSymbol must be non-empty`]);
+    return { mode: "symbol_insert", side: "before", symbol: op.beforeSymbol, lines: op.lines };
+  }
+  if ("afterSymbol" in op) {
+    if (op.afterSymbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.afterSymbol must be non-empty`]);
+    return { mode: "symbol_insert", side: "after", symbol: op.afterSymbol, lines: op.lines };
+  }
+  if ("from" in op) {
+    if (!REF_RE.test(op.from))
+      throw new ToolArgsError([
+        `${label}.from must match "line#hash" (e.g. "42#a7f"); got ${JSON.stringify(op.from)}`,
+      ]);
+    if (op.to !== undefined && !REF_RE.test(op.to))
+      throw new ToolArgsError([`${label}.to must match "line#hash"; got ${JSON.stringify(op.to)}`]);
+    return {
+      mode: "range",
+      from: op.from.toLowerCase(),
+      ...(op.to !== undefined ? { to: op.to.toLowerCase() } : {}),
+      lines: op.lines,
+    };
+  }
+  if ("before" in op) {
+    if (!REF_RE.test(op.before))
+      throw new ToolArgsError([
+        `${label}.before must match "line#hash"; got ${JSON.stringify(op.before)}`,
+      ]);
+    return { mode: "insert", side: "before", ref: op.before.toLowerCase(), lines: op.lines };
+  }
+  if ("after" in op) {
+    if (!REF_RE.test(op.after))
+      throw new ToolArgsError([
+        `${label}.after must match "line#hash"; got ${JSON.stringify(op.after)}`,
+      ]);
+    return { mode: "insert", side: "after", ref: op.after.toLowerCase(), lines: op.lines };
+  }
+  if ("find" in op) {
+    if (op.find.length === 0) throw new ToolArgsError([`${label}.find must be non-empty`]);
+    return {
+      mode: "find",
+      find: op.find,
+      replace: op.replace,
+      all: Boolean(op.all),
+      ...(op.in !== undefined ? { in: op.in } : {}),
+    };
+  }
+  throw new ToolArgsError([`${label}: unrecognized patch operation`]);
+}
+
+function normalizeFileSpecs(args: PatchArgs): FileEditsSpec[] {
+  if (!Array.isArray(args.files) || args.files.length === 0) {
+    throw new ToolArgsError(["files must be a non-empty array"]);
+  }
+  const seen = new Set<string>();
+  for (const entry of args.files) {
+    if (entry.path.trim().length === 0)
+      throw new ToolArgsError(["each files[] entry requires a non-empty path"]);
+    if (!Array.isArray(entry.edits) || entry.edits.length === 0)
+      throw new ToolArgsError([`files entry "${entry.path}" requires a non-empty edits array`]);
+    if (seen.has(entry.path))
+      throw new ToolArgsError([
+        `duplicate path "${entry.path}" in files[]; combine edits for the same file`,
+      ]);
+    seen.add(entry.path);
+  }
+  return args.files;
+}
+
+export function applyPatchTool(ctx: Context, binary: string): void {
+  const sandbox = new PatchSandboxController(ctx);
+  ctx.tools.register(
+    defineTool({
+      name: "patch",
+      description:
+        "Atomically verify and apply edits to one or more existing UTF-8 text files. Supports symbol replace/insert (from outline), verified line#hash replace/insert (from read/grep), and literal or symbol-scoped find/replace. All files and ops are verified before any file is written; hash mismatches report drift hints and closest lines.",
+      parameters: {
+        files: {
+          type: "array",
+          required: true,
+          description: "One or more files and their edits, verified atomically before writing.",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              path: { type: "string", required: true },
+              edits: { type: "array", required: true, items: PATCH_OP_SCHEMA },
+            },
+          },
+        },
+        ...sandbox.schemaFields(),
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            ok: { type: "boolean", required: true },
+            skipped: { type: "boolean", required: true },
+            affectedPaths: { type: "array", required: true, items: { type: "string" } },
+            files: {
+              type: "array",
+              required: true,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  path: { type: "string", required: true },
+                  applied: { type: "integer", required: true },
+                  skipped: { type: "integer", required: true },
+                  totalLines: { type: "integer" },
+                  netDelta: { type: "integer", required: true },
+                  syntaxWarning: {
+                    type: "object",
+                    additionalProperties: false,
+                    properties: {
+                      before: { type: "integer", required: true },
+                      after: { type: "integer", required: true },
+                      lines: { type: "array", required: true, items: { type: "integer" } },
+                    },
+                  },
+                  edits: {
+                    type: "array",
+                    required: true,
+                    items: {
+                      type: "object",
+                      additionalProperties: false,
+                      properties: {
+                        oldRange: { type: "string", required: true },
+                        newRange: { type: "string", required: true },
+                        removed: { type: "integer", required: true },
+                        added: { type: "integer", required: true },
+                        delta: { type: "integer", required: true },
+                        skipped: { type: "boolean" },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => {
+          const v = value as {
+            skipped: boolean;
+            files: Omit<KitFileStageSummary, "afterContent">[];
+          };
+          if (v.skipped) return [{ type: "text", text: "Patch skipped (no effective changes)." }];
+          const summary = v.files
+            .map((f) => {
+              const delta = f.netDelta >= 0 ? `+${f.netDelta}` : String(f.netDelta);
+              const warn = f.syntaxWarning
+                ? ` [syntax warning: ${f.syntaxWarning.before}->${f.syntaxWarning.after} err @ L${f.syntaxWarning.lines.join(",")}]`
+                : "";
+              return `${f.path}: ${f.applied} applied (${delta}L${f.totalLines !== undefined ? `, ${f.totalLines}L total` : ""})${warn}`;
+            })
+            .join("\n");
+          return [{ type: "text", text: summary }];
+        },
+      },
+      isConcurrencySafe: () => false,
+      async execute(args: PatchArgs, exec) {
+        const specs = normalizeFileSpecs(args);
+        const sandboxPolicy = await sandbox.resolvePolicy("patch", args, exec);
+        const cwd = await sessionCwd(ctx, exec);
+
+        // Preflight: resolve, stat, read, and verify edit-intent for every target file.
+        interface LoadedTarget {
+          spec: FileEditsSpec;
+          target: FsTarget;
+          info: FsInfo;
+          text: string;
+          intent: FsWriteIntent;
+        }
+        const loaded: LoadedTarget[] = await Promise.all(
+          specs.map(async (spec) => {
+            const target = await ctx.fs.resolve(spec.path, { cwd, signal: exec.signal });
+            const info = await ctx.fs.stat(target, exec.signal);
+            if (info === undefined) {
+              ctx.emit("fs/observed", target, { kind: "absent" }, exec);
+              throw new FsError(
+                `cannot patch "${target.displayPath}": file not found`,
+                "FS_NOT_FOUND",
+              );
+            }
+            if (info.type !== "file") {
+              throw new FsError(
+                `cannot patch "${target.displayPath}": not a regular file`,
+                "FS_NOT_REGULAR_FILE",
+              );
+            }
+            const editGuard = await ctx.waterfall("fs/edit-intent", target, exec, () => undefined);
+            const version = editGuard?.version ?? info.version;
+            const text = await ctx.fs.readText(target, exec.signal);
+            return {
+              spec,
+              target,
+              info,
+              text,
+              intent: { kind: "replaceIfVersion", version },
+            };
+          }),
+        );
+
+        const stageReq = {
+          files: loaded.map((item) => ({
+            path: item.spec.path,
+            text: item.text,
+            ops: item.spec.edits.map((op, i) => serializeOp(op, `${item.spec.path}[${i}]`)),
+          })),
+        };
+
+        const staged = await runKitJson<KitStageResponse>(binary, ["stage-patch"], {
+          cwd,
+          stdin: JSON.stringify(stageReq),
+          signal: exec.signal,
+          caller: "patch",
+        });
+        if (!staged.ok) {
+          throw new Error(staged.error ?? "patch preflight failed");
+        }
+
+        const byPath = new Map(loaded.map((item) => [item.spec.path, item]));
+        const affectedPaths: string[] = [];
+        if (!staged.skipped) {
+          for (const summary of staged.files) {
+            if (summary.afterContent === undefined) continue;
+            const item = byPath.get(summary.path);
+            if (item === undefined) continue;
+            const written = await ctx.fs.writeText(
+              item.target,
+              summary.afterContent,
+              item.intent,
+              exec.signal,
+              sandboxPolicy,
+            );
+            ctx.emit(
+              "fs/observed",
+              item.target,
+              { kind: "present", version: written.version },
+              exec,
+            );
+            affectedPaths.push(ctx.fs.processPath(item.target));
+          }
+        }
+
+        return {
+          ok: true,
+          skipped: staged.skipped,
+          affectedPaths,
+          files: staged.files.map((f) => ({
+            path: f.path,
+            applied: f.applied,
+            skipped: f.skipped,
+            ...(f.totalLines !== undefined ? { totalLines: f.totalLines } : {}),
+            netDelta: f.netDelta,
+            ...(f.syntaxWarning !== undefined ? { syntaxWarning: f.syntaxWarning } : {}),
+            edits: f.edits,
+          })),
+        };
+      },
+      presentCall(args: PatchArgs): GenericCallView {
+        const paths = Array.isArray(args.files) ? args.files.map((f) => f.path) : [];
+        const title = paths.length === 1 ? `Patch ${paths[0]}` : `Patch ${paths.length} files`;
+        return {
+          card: "generic",
+          kind: "edit",
+          title,
+          ...(paths.length > 0 ? { locations: paths.map((p) => ({ path: p })) } : {}),
+        };
+      },
+    }),
+  );
+}

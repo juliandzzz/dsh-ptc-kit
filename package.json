@@ -1,0 +1,71 @@
+{
+  "name": "dsh-ptc-kit",
+  "version": "0.1.0",
+  "description": "Fast Rust-backed coding toolset for DeepSeek Harness (DSH): hashed read/grep, .gitignore-aware glob, 55-language outline, atomic symbol/hash patch, concurrent bounded check, structure-aware output budgeting, and mode/model prompt guidance.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:ts": "tsrs -p tsconfig.json",
+    "build:rust": "cargo build --release --manifest-path crates/ptc-kit/Cargo.toml",
+    "typecheck": "tsrs -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path crates/ptc-kit/Cargo.toml",
+    "lint": "oxlint src test",
+    "fmt": "oxfmt src test",
+    "fmt:check": "oxfmt --check src test",
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run fmt:check"
+  },
+  "engines": {
+    "dsh": "^0.2.3-alpha.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0-alpha.2",
+    "@deepseek-ai/dsh-fs": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-sandbox": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-sandbox-policy": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-shell": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-shell-env": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-subprocess": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-working-directory": "^0.2.3-alpha.3",
+    "@deepseek-ai/schemastery": "^3.20.0-alpha.2"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "link:../../deepseek-harness/vendor/cordis",
+    "@deepseek-ai/dsh-brand": "link:../../deepseek-harness/packages/util/brand",
+    "@deepseek-ai/dsh-fs": "link:../../deepseek-harness/packages/fs/fs",
+    "@deepseek-ai/dsh-llm": "link:../../deepseek-harness/packages/llm/llm",
+    "@deepseek-ai/dsh-sandbox": "link:../../deepseek-harness/packages/sandbox/sandbox",
+    "@deepseek-ai/dsh-sandbox-policy": "link:../../deepseek-harness/packages/sandbox/sandbox-policy",
+    "@deepseek-ai/dsh-shell": "link:../../deepseek-harness/packages/shell/shell",
+    "@deepseek-ai/dsh-shell-env": "link:../../deepseek-harness/packages/shell/shell-env",
+    "@deepseek-ai/dsh-subprocess": "link:../../deepseek-harness/packages/subprocess/subprocess",
+    "@deepseek-ai/dsh-system-prompt": "link:../../deepseek-harness/packages/core/system-prompt",
+    "@deepseek-ai/dsh-tools": "link:../../deepseek-harness/packages/core/tools",
+    "@deepseek-ai/dsh-user-approval": "link:../../deepseek-harness/packages/interaction/user-approval",
+    "@deepseek-ai/dsh-working-directory": "link:../../deepseek-harness/packages/session/working-directory",
+    "@deepseek-ai/schemastery": "link:../../deepseek-harness/vendor/schemastery",
+    "@types/node": "^22.20.0",
+    "oxfmt": "0.78.0",
+    "oxlint": "1.93.0",
+    "tsrs": "0.20.0-ts7.1.0-beta",
+    "vitest": "^4.1.11"
+  },
+  "private": true
+}
