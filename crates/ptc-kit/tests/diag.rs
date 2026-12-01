@@ -1,0 +1,635 @@
+//! Behavioral contract for diagnostic slicing and multi-toolchain location extraction.
+
+use ptc_kit::diag::{CheckLocation, DiagRequest, DiagResponse, analyze};
+
+fn request(text: &str, tool: Option<&str>, command: &str) -> DiagRequest {
+    DiagRequest {
+        text: text.to_string(),
+        command: command.to_string(),
+        tool: tool.map(str::to_string),
+        max_chars: 2400,
+        skip_diagnostics: false,
+    }
+}
+
+fn parse(text: &str, tool: &str) -> Vec<CheckLocation> {
+    analyze(&request(text, Some(tool), "")).locations
+}
+
+fn parse_command(text: &str, command: &str) -> Vec<CheckLocation> {
+    analyze(&request(text, None, command)).locations
+}
+
+fn loc(path: &str, line: usize, col: Option<usize>) -> CheckLocation {
+    CheckLocation {
+        path: path.to_string(),
+        line,
+        col,
+    }
+}
+
+fn diagnostics_of(text: &str, max_chars: usize, skip_diagnostics: bool) -> String {
+    analyze(&DiagRequest {
+        text: text.to_string(),
+        command: String::new(),
+        tool: None,
+        max_chars,
+        skip_diagnostics,
+    })
+    .diagnostics
+}
+
+#[test]
+fn cargo_parses_arrows_and_panics_with_required_column() {
+    let text = "\
+error[E0308]: mismatched types
+  --> src/main.rs:12:5
+   |
+12 |     let flag: u8 = \"s\";
+   |                    ^^^ expected `u8`, found `&str`
+
+thread 'main' panicked at src/lib.rs:7:3:
+index out of bounds";
+    assert_eq!(
+        parse(text, "cargo"),
+        vec![
+            loc("src/main.rs", 12, Some(5)),
+            loc("src/lib.rs", 7, Some(3))
+        ]
+    );
+    // Cargo diagnostics always carry a column and are never bare `path:line:col`.
+    assert_eq!(
+        parse("  --> src/main.rs:12\nsrc/main.rs:3:4: error", "cargo"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn tsc_parses_both_error_forms() {
+    let text = "\
+src/app.ts(10,4): error TS2322: Type 'string' is not assignable to type 'number'.
+src/util.ts:7:9 - error TS2554: Expected 1 arguments, but got 2.";
+    assert_eq!(
+        parse(text, "tsc"),
+        vec![
+            loc("src/app.ts", 10, Some(4)),
+            loc("src/util.ts", 7, Some(9)),
+        ]
+    );
+    // Only `error TS####` suffixes are TypeScript diagnostics.
+    assert!(parse("src/app.ts(10,4): note", "tsc").is_empty());
+    assert!(parse("src/app.ts:10:4 - note TS2322", "tsc").is_empty());
+}
+
+#[test]
+fn python_parses_tracebacks_and_short_forms() {
+    let text = "\
+Traceback (most recent call last):
+  File \"/app/main.py\", line 12, in <module>
+    run()
+  File \"/app/pkg/lib.pyi\", line 30
+/app/pkg/mod.py:8:4: error: undefined name
+/app/pkg/mod.pyi:2:3: error";
+    assert_eq!(
+        parse(text, "python"),
+        vec![
+            loc("/app/main.py", 12, None),
+            loc("/app/pkg/lib.pyi", 30, None),
+            loc("/app/pkg/mod.py", 8, Some(4)),
+            loc("/app/pkg/mod.pyi", 2, Some(3)),
+        ]
+    );
+    // The short form needs a trailing colon after the line number.
+    assert!(parse("app/main.py:12", "python").is_empty());
+    // A column without its own trailing colon is dropped instead of invented.
+    assert_eq!(
+        parse("app/main.py:12:3", "python"),
+        vec![loc("app/main.py", 12, None)]
+    );
+}
+
+#[test]
+fn go_parses_compiler_locations() {
+    let text = "\
+/app/main.go:21:6: undefined: run
+/app/main.go:30: too many arguments";
+    assert_eq!(
+        parse(text, "go"),
+        vec![
+            loc("/app/main.go", 21, Some(6)),
+            loc("/app/main.go", 30, None),
+        ]
+    );
+}
+
+#[test]
+fn node_requires_stack_frame_framing_and_strips_file_scheme() {
+    let text = "\
+    at render (file:///app/src/main.js:10:5)
+    at /app/src/util.js:22:9
+    at Object.<anonymous> (/app/node_modules/pkg/index.js:1:1)
+❯ src/cli.ts:4:11";
+    assert_eq!(
+        parse(text, "node"),
+        vec![
+            loc("/app/src/main.js", 10, Some(5)),
+            loc("/app/src/util.js", 22, Some(9)),
+            loc("src/cli.ts", 4, Some(11)),
+        ]
+    );
+    // Without `file://`, `at`, or `❯` there is no stack frame to anchor on.
+    assert!(parse("src/main.js:3:4", "node").is_empty());
+}
+
+#[test]
+fn lean_zero_column_becomes_no_column() {
+    assert_eq!(
+        parse("/app/Foo.lean:12:0: error: unknown identifier", "lean"),
+        vec![loc("/app/Foo.lean", 12, None)]
+    );
+    assert_eq!(
+        parse("/app/Foo.lean:12:5: error: unknown identifier", "lean"),
+        vec![loc("/app/Foo.lean", 12, Some(5))]
+    );
+    // The Lean parser needs the `: error` suffix and an explicit column.
+    assert!(parse("/app/Foo.lean:12: error: nope", "lean").is_empty());
+}
+
+#[test]
+fn cc_parses_optional_column_after_path() {
+    assert_eq!(
+        parse("src/main.c:9:3: error: expected ';'", "cc"),
+        vec![loc("src/main.c", 9, Some(3))]
+    );
+    assert_eq!(
+        parse("src/main.zig:12: error: unused local", "cc"),
+        vec![loc("src/main.zig", 12, None)]
+    );
+    assert_eq!(
+        parse("src/main.c:9:3: fatal error: x.h: No such file", "cc"),
+        vec![loc("src/main.c", 9, Some(3))]
+    );
+    assert!(parse("src/main.c:9:3: warning: unused variable", "cc").is_empty());
+}
+
+#[test]
+fn typst_and_latex_parse_their_markers() {
+    assert_eq!(
+        parse("error: unknown variable\n  ┌─ main.typ:3:11", "typst"),
+        vec![loc("main.typ", 3, Some(11))]
+    );
+    assert_eq!(
+        parse("  --> main.typ:7", "typst"),
+        vec![loc("main.typ", 7, None)]
+    );
+    assert_eq!(
+        parse(
+            "./main.tex:7: LaTeX Error: Missing \\begin{document}",
+            "latex"
+        ),
+        vec![loc("./main.tex", 7, None)]
+    );
+    assert!(parse("./main.tex:7 note", "latex").is_empty());
+}
+
+#[test]
+fn dotnet_requires_an_error_code_suffix() {
+    assert_eq!(
+        parse(
+            "Program.cs(12,5): error CS0103: The name 'x' does not exist",
+            "dotnet"
+        ),
+        vec![loc("Program.cs", 12, Some(5))]
+    );
+    assert_eq!(
+        parse(
+            "Script.fs(3,1): warning FS0025: Incomplete pattern matches",
+            "dotnet"
+        ),
+        vec![loc("Script.fs", 3, Some(1))]
+    );
+    assert_eq!(
+        parse(
+            "Module.vb(9,2): error BC30451: 'x' is not declared",
+            "dotnet"
+        ),
+        vec![loc("Module.vb", 9, Some(2))]
+    );
+    assert!(parse("Program.cs(12,5): note CS0103: x", "dotnet").is_empty());
+}
+
+#[test]
+fn jvm_strips_file_scheme_and_accepts_optional_column() {
+    let text = "\
+file:///app/src/Main.java:10:5: error: cannot find symbol
+/app/src/Api.kt:3: error: unresolved reference
+C:/src/Main.scala:7:2: error: type mismatch";
+    assert_eq!(
+        parse(text, "jvm"),
+        vec![
+            loc("/app/src/Main.java", 10, Some(5)),
+            loc("/app/src/Api.kt", 3, None),
+            loc("C:/src/Main.scala", 7, Some(2)),
+        ]
+    );
+    // `.kt` must not shadow the longer `.kts` extension.
+    assert_eq!(parse("a.kts:1:2:3", "jvm"), vec![loc("a.kts", 1, Some(2))]);
+}
+
+#[test]
+fn cmake_and_terraform_parse_their_messages() {
+    let cmake = "\
+CMake Error at CMakeLists.txt:12 (find_package):
+CMake Warning at cmake/deps.cmake:9 (message):";
+    assert_eq!(
+        parse(cmake, "cmake"),
+        vec![
+            loc("CMakeLists.txt", 12, None),
+            loc("cmake/deps.cmake", 9, None),
+        ]
+    );
+    let terraform = "\
+on main.tf line 23, in resource \"aws_instance\" \"web\":
+on module/vpc.tfvars line 4:";
+    assert_eq!(
+        parse(terraform, "terraform"),
+        vec![loc("main.tf", 23, None), loc("module/vpc.tfvars", 4, None),]
+    );
+    assert!(parse("on notes.txt line 23", "terraform").is_empty());
+}
+
+#[test]
+fn ocaml_parses_quoted_file_lines() {
+    assert_eq!(
+        parse("File \"src/main.ml\", line 42, characters 5-9:", "ocaml"),
+        vec![loc("src/main.ml", 42, None)]
+    );
+}
+
+#[test]
+fn generic_parser_covers_unlabelled_diagnostics() {
+    let text = "\
+ --> src/x.rs:3:4
+┌─ docs/doc.typ:5:2
+──▶ src/y.rs:9
+==> src/z.rs:1:1
+CMake Error at build/CMakeLists.txt:12
+File \"/app/tool.py\", line 8, in <module>
+in /app/page.php on line 14
+on main.tf line 5
+script.sh: line 12: foo: command not found
+src/main.rs(30,2): error
+    at /app/stack.js:44:7
+file:///app/bundled.js:6:7";
+    assert_eq!(
+        parse(text, "generic"),
+        vec![
+            loc("src/x.rs", 3, Some(4)),
+            loc("docs/doc.typ", 5, Some(2)),
+            loc("src/y.rs", 9, None),
+            loc("src/z.rs", 1, Some(1)),
+            loc("build/CMakeLists.txt", 12, None),
+            loc("/app/tool.py", 8, None),
+            loc("/app/page.php", 14, None),
+            loc("main.tf", 5, None),
+            loc("script.sh", 12, None),
+            loc("src/main.rs", 30, Some(2)),
+            loc("/app/stack.js", 44, Some(7)),
+            loc("/app/bundled.js", 6, Some(7)),
+        ]
+    );
+}
+
+#[test]
+fn generic_parser_rejects_timestamps_urls_and_non_source_paths() {
+    let text = "\
+12:34:56 INFO starting worker
+2026-11-29 12:34:56 ready
+see https://example.com:8080/api for details
+node:internal/modules/cjs/loader:1234
+    at Object.<anonymous> (/app/node_modules/pkg/index.js:10:5)
+at <anonymous>:1:1
+Compiling error-chain v0.1.0
+notasource:12: error
+src/extensionless:12: error";
+    assert_eq!(parse(text, "generic"), Vec::new());
+}
+
+#[test]
+fn generic_accepts_well_known_filenames_without_extension() {
+    let text = "\
+justfile:12: error
+Makefile:4: error
+Dockerfile.prod:8: error
+CMakeLists.txt:3: error
+Rakefile:5: error
+Gemfile:6: error
+.bashrc:7: error
+.gitconfig:9: error";
+    assert_eq!(
+        parse(text, "generic"),
+        vec![
+            loc("justfile", 12, None),
+            loc("Makefile", 4, None),
+            loc("Dockerfile.prod", 8, None),
+            loc("CMakeLists.txt", 3, None),
+            loc("Rakefile", 5, None),
+            loc("Gemfile", 6, None),
+            loc(".bashrc", 7, None),
+            loc(".gitconfig", 9, None),
+        ]
+    );
+    assert_eq!(
+        parse("main.rs:3:4: error", "generic"),
+        vec![loc("main.rs", 3, Some(4))]
+    );
+}
+
+#[test]
+fn generic_accepts_dotnet_extensions() {
+    assert_eq!(
+        parse("src/Program.fs:3:4: error FS0039", "generic"),
+        vec![loc("src/Program.fs", 3, Some(4))]
+    );
+    assert_eq!(
+        parse("src/Module.vb:9: error", "generic"),
+        vec![loc("src/Module.vb", 9, None)]
+    );
+}
+
+#[test]
+fn locations_are_deduplicated_by_path_and_line_and_capped() {
+    let repeated = "\
+src/main.rs:10:2: error
+src/main.rs:10:9: error
+src/other.rs:11:1: error";
+    assert_eq!(
+        parse(repeated, "generic"),
+        vec![
+            loc("src/main.rs", 10, Some(2)),
+            loc("src/other.rs", 11, Some(1)),
+        ]
+    );
+
+    let mut text = String::new();
+    for line in 1..=15 {
+        text.push_str(&format!("src/file{line}.rs:{line}:1: error\n"));
+    }
+    let locations = parse(&text, "generic");
+    assert_eq!(locations.len(), 12);
+    assert_eq!(locations[0], loc("src/file1.rs", 1, Some(1)));
+    assert_eq!(locations[11], loc("src/file12.rs", 12, Some(1)));
+}
+
+#[test]
+fn locations_require_positive_line_and_column() {
+    assert_eq!(
+        parse("src/x.rs:3:0: error", "generic"),
+        vec![loc("src/x.rs", 3, None)]
+    );
+    assert!(parse("src/x.rs:0:4: error", "generic").is_empty());
+}
+
+#[test]
+fn ansi_escapes_are_stripped_before_matching() {
+    let text = "\u{1b}[1m\u{1b}[31merror[E0308]\u{1b}[0m: mismatched types\n\u{1b}[1m --> \u{1b}[0msrc/main.rs:3:9: error";
+    assert_eq!(parse(text, "cargo"), vec![loc("src/main.rs", 3, Some(9))]);
+}
+
+#[test]
+fn tool_inference_matches_the_command_rules() {
+    // Each case parses only when the inferred parser is the expected one.
+    let cases: &[(&str, &str, Vec<CheckLocation>)] = &[
+        ("cargo test --lib", "src/main.rs:3:4: error", Vec::new()),
+        (
+            "rustc --edition 2024 src/main.rs",
+            "src/main.rs:3:4: error",
+            Vec::new(),
+        ),
+        ("tsc --noEmit", "src/app.ts(10,4): note", Vec::new()),
+        (
+            "python3 -m pytest -q",
+            "app/main.py:12:3",
+            vec![loc("app/main.py", 12, None)],
+        ),
+        (
+            "mypy app",
+            "app/main.py:12:3",
+            vec![loc("app/main.py", 12, None)],
+        ),
+        (
+            "go test ./...",
+            "main.go:21:6: undefined: run",
+            vec![loc("main.go", 21, Some(6))],
+        ),
+        ("node server.js", "src/main.js:1:2", Vec::new()),
+        ("pnpm test", "src/main.js:1:2", Vec::new()),
+        ("npm run vitest", "src/main.js:1:2", Vec::new()),
+        ("bun test", "src/main.js:1:2", Vec::new()),
+        ("lake build", "Foo.lean:12:0", Vec::new()),
+        ("lean --make Foo.lean", "Foo.lean:12:0", Vec::new()),
+        (
+            "gcc -c src/main.c",
+            "src/main.c:9:3: warning: unused",
+            Vec::new(),
+        ),
+        ("clang -c x.c", "x.c:9:3: warning: unused", Vec::new()),
+        ("typst compile main.typ", "──▶ main.typ:3:11", Vec::new()),
+        ("pdflatex main.tex", "main.tex:7 note", Vec::new()),
+        ("lualatex main.tex", "main.tex:7 note", Vec::new()),
+        ("dotnet build", "Program.cs(12,5): note", Vec::new()),
+        (
+            "javac -d out C:/src/Main.java",
+            "C:/src/Main.java:3:4: error: x",
+            vec![loc("C:/src/Main.java", 3, Some(4))],
+        ),
+        (
+            "mvn -q test",
+            "C:/src/Main.java:3:4: error: x",
+            vec![loc("C:/src/Main.java", 3, Some(4))],
+        ),
+        ("cmake --build build", "CMakeLists.txt:9: error", Vec::new()),
+        (
+            "ctest --output-on-failure",
+            "CMakeLists.txt:9: error",
+            Vec::new(),
+        ),
+        ("terraform plan", "on notes.txt line 23", Vec::new()),
+        ("tofu plan", "on notes.txt line 23", Vec::new()),
+        ("dune build", "src/x.ml:3:4:", Vec::new()),
+        ("ocamlopt -c src/x.ml", "src/x.ml:3:4:", Vec::new()),
+        (
+            "echo done",
+            "src/x.rs:3:4: error",
+            vec![loc("src/x.rs", 3, Some(4))],
+        ),
+    ];
+    for (command, text, expected) in cases {
+        assert_eq!(
+            &parse_command(text, command),
+            expected,
+            "command: {command}"
+        );
+    }
+}
+
+#[test]
+fn explicit_tool_overrides_command_and_unknown_names_fall_back() {
+    let explicit = analyze(&request("app/main.py:12:3", Some("python"), "cargo test"));
+    assert_eq!(explicit.locations, vec![loc("app/main.py", 12, None)]);
+
+    let unknown = analyze(&request("main.tex:7 note", Some("not-a-tool"), ""));
+    assert_eq!(unknown.locations, vec![loc("main.tex", 7, None)]);
+
+    let named_generic = analyze(&request("src/x.rs:3:4: error", Some("generic"), ""));
+    assert_eq!(named_generic.locations, vec![loc("src/x.rs", 3, Some(4))]);
+
+    let inferred_generic = analyze(&request("src/x.rs:3:4: error", None, ""));
+    assert_eq!(
+        inferred_generic.locations,
+        vec![loc("src/x.rs", 3, Some(4))]
+    );
+}
+
+#[test]
+fn request_defaults_and_response_json_contract() {
+    let req: DiagRequest =
+        serde_json::from_str(r#"{"text":"src/x.rs:3:4: error"}"#).expect("deserialize");
+    assert_eq!(req.command, "");
+    assert_eq!(req.tool, None);
+    assert_eq!(req.max_chars, 2400);
+    assert!(!req.skip_diagnostics);
+
+    let response = analyze(&req);
+    assert_eq!(response.locations, vec![loc("src/x.rs", 3, Some(4))]);
+    let json = serde_json::to_string(&response).expect("serialize");
+    assert!(
+        json.contains(r#""locations":[{"path":"src/x.rs","line":3,"col":4}]"#),
+        "json: {json}"
+    );
+    let back: DiagResponse = serde_json::from_str(&json).expect("roundtrip");
+    assert_eq!(back, response);
+
+    let without_col = serde_json::to_string(&loc("src/x.rs", 9, None)).expect("serialize");
+    assert_eq!(without_col, r#"{"path":"src/x.rs","line":9}"#);
+}
+
+#[test]
+fn skip_diagnostics_leaves_locations_intact() {
+    let req = request("error: boom\n  --> src/main.rs:3:4", Some("cargo"), "");
+    let mut skipped = req.clone();
+    skipped.skip_diagnostics = true;
+
+    let with = analyze(&req);
+    let without = analyze(&skipped);
+    assert_eq!(with.locations, vec![loc("src/main.rs", 3, Some(4))]);
+    assert_eq!(without.locations, with.locations);
+    assert!(!with.diagnostics.is_empty());
+    assert!(without.diagnostics.is_empty());
+}
+
+#[test]
+fn diagnostics_window_anchors_two_lines_before_the_first_error() {
+    let mut lines: Vec<String> = (0..40).map(|index| format!("l{index}")).collect();
+    lines[10] = "error: boom".to_string();
+    let diagnostics = diagnostics_of(&lines.join("\n"), 2400, false);
+    assert_eq!(diagnostics, lines[8..28].join("\n"));
+}
+
+#[test]
+fn diagnostics_fall_back_to_the_last_twenty_lines() {
+    let lines: Vec<String> = (0..30).map(|index| format!("l{index}")).collect();
+    let diagnostics = diagnostics_of(&lines.join("\n"), 2400, false);
+    assert_eq!(diagnostics, lines[10..30].join("\n"));
+}
+
+#[test]
+fn diagnostics_ignore_non_error_noise() {
+    let noise = [
+        "Compiling error-chain v0.1.0",
+        "Found 0 errors",
+        "ℹ fail 0",
+        "test handles_error_case ... ok",
+        "warning: unused variable",
+        "0 FAILED",
+    ];
+    let mut lines: Vec<String> = noise.iter().map(|line| line.to_string()).collect();
+    lines.extend((0..30).map(|index| format!("tail {index}")));
+    let diagnostics = diagnostics_of(&lines.join("\n"), 2400, false);
+    let expected: Vec<String> = (10..30).map(|index| format!("tail {index}")).collect();
+    assert_eq!(diagnostics, expected.join("\n"));
+}
+
+#[test]
+fn diagnostics_anchor_on_every_supported_error_shape() {
+    let anchors = [
+        "error: boom",
+        "TypeError: boom",
+        "error TS2322: wrong type",
+        "error[E0308]: mismatched types",
+        "error [E0308]: mismatched types",
+        "CMake Error at CMakeLists.txt:3",
+        "FAILED tests::it_works",
+        "thread 'main' panicked at src/lib.rs:1:1",
+        "Traceback (most recent call last):",
+        "AssertionError: nope",
+        "✖ failing test",
+        "  not ok 1 - failing test",
+    ];
+    for anchor in anchors {
+        let mut lines: Vec<String> = vec![anchor.to_string()];
+        lines.extend((0..29).map(|index| format!("l{index}")));
+        let diagnostics = diagnostics_of(&lines.join("\n"), 2400, false);
+        assert!(
+            diagnostics.starts_with(anchor),
+            "anchor not detected: {anchor:?} -> {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_truncate_to_max_chars() {
+    let text = format!("error: boom\n{}", "detail ".repeat(100));
+    let diagnostics = diagnostics_of(&text, 20, false);
+    assert_eq!(diagnostics.chars().count(), 20);
+    assert!(
+        diagnostics.starts_with("error: boom"),
+        "got {diagnostics:?}"
+    );
+}
+
+#[test]
+fn diagnostics_window_clamps_at_end_of_output() {
+    let mut lines: Vec<String> = (0..40).map(|index| format!("l{index}")).collect();
+    lines[39] = "error: boom".to_string();
+    assert_eq!(
+        diagnostics_of(&lines.join("\n"), 2400, false),
+        lines[37..40].join("\n")
+    );
+}
+
+#[test]
+fn diagnostics_handle_trailing_empty_lines_and_empty_text() {
+    let mut lines: Vec<String> = (0..30).map(|index| format!("l{index}")).collect();
+    lines[5] = "error: boom".to_string();
+    assert_eq!(
+        diagnostics_of(&format!("{}\n", lines.join("\n")), 2400, false),
+        lines[3..23].join("\n")
+    );
+    // Only one trailing empty line is dropped, and the extra one falls outside the window.
+    assert_eq!(
+        diagnostics_of(&format!("{}\n\n", lines.join("\n")), 2400, false),
+        lines[3..23].join("\n")
+    );
+    assert_eq!(diagnostics_of("", 2400, false), "");
+    assert_eq!(diagnostics_of("\n\n\n", 2400, false), "\n\n");
+}
+
+#[test]
+fn diagnostics_normalize_crlf_line_endings() {
+    let mut lines: Vec<String> = (0..30).map(|index| format!("l{index}")).collect();
+    lines[5] = "error: boom".to_string();
+    let diagnostics = diagnostics_of(&lines.join("\r\n"), 2400, false);
+    assert_eq!(diagnostics, lines[3..23].join("\n"));
+    assert!(!diagnostics.contains('\r'));
+}
