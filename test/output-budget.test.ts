@@ -7,6 +7,7 @@ import type { PostToolDecision, ToolExecution, ToolExecutionResult } from "@deep
 import {
   Config,
   DEFAULT_DISPATCH_LOG_MAX_BYTES,
+  DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES,
   DEFAULT_PTC_MAX_BYTES,
   applyOutputBudget,
   resolveOutputBudgetConfig,
@@ -320,18 +321,27 @@ describe("output-budget tools/post-execute hook", () => {
 
     const parsedDefault = Config({});
     expect(parsedDefault.outputBudget).toBe(true);
-    const parsedCustom = Config({ outputBudget: { maxBytes: 32_768, dispatchLogMaxBytes: 512 } });
+    const parsedCustom = Config({
+      outputBudget: { maxBytes: 32_768, dispatchLogMaxBytes: 512, dispatchLogSummaryMaxBytes: 192 },
+    });
     const resolved = resolveOutputBudgetConfig(parsedCustom.outputBudget);
     expect(resolved.maxBytes).toBe(32_768);
     expect(resolved.dispatchLogMaxBytes).toBe(512);
+    expect(resolved.dispatchLogSummaryMaxBytes).toBe(192);
     expect(resolveOutputBudgetConfig(undefined).maxBytes).toBe(DEFAULT_PTC_MAX_BYTES);
     expect(resolveOutputBudgetConfig(undefined).dispatchLogMaxBytes).toBe(
       DEFAULT_DISPATCH_LOG_MAX_BYTES,
     );
+    expect(resolveOutputBudgetConfig(undefined).dispatchLogSummaryMaxBytes).toBe(
+      DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES,
+    );
     expect(resolveOutputBudgetConfig({ dispatchLogMaxBytes: 0 }).dispatchLogMaxBytes).toBe(0);
+    expect(
+      resolveOutputBudgetConfig({ dispatchLogSummaryMaxBytes: 0 }).dispatchLogSummaryMaxBytes,
+    ).toBe(0);
   });
 
-  it("caps persisted tool/ptc-dispatch logs for read-only sub-calls to 1024 B without spilling", async () => {
+  it("summarizes navigation/context sub-calls to 1 header line and caps general sub-calls without spilling", async () => {
     let spillCalls = 0;
     const h = makeBudgetHarness({
       spillStore: {
@@ -341,26 +351,69 @@ describe("output-budget tools/post-execute hook", () => {
         },
       },
     });
-    const bigRead = Array.from({ length: 200 }, (_, i) => `${i + 1}#abc| const v${i} = ${i};`).join(
-      "\n",
-    );
+    const bigRead = [
+      "src/app.ts (1-200/200)",
+      ...Array.from({ length: 200 }, (_, i) => `${i + 1}#abc| const v${i} = ${i};`),
+    ].join("\n");
 
-    for (const toolName of ["read", "grep", "glob", "outline"]) {
+    // Navigation/context-loading sub-calls summarize to 1 header line <= 256 B.
+    for (const toolName of [
+      "read",
+      "grep",
+      "glob",
+      "outline",
+      "skill",
+      "list_agents",
+      "memory",
+      "history",
+    ]) {
+      const logged = await h.runDispatchLog(toolName, [{ type: "text", text: bigRead }]);
+      const text = logged[0]?.type === "text" ? logged[0].text : "";
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(256);
+      expect(text).toContain("src/app.ts (1-200/200)");
+      expect(text).not.toContain("2#abc|");
+      expect(text).toContain("[ptc-kit: dispatch log truncated;");
+    }
+
+    // General sub-calls (bash/check/job_output/mcp) keep up to 1024 B multi-line preview.
+    for (const toolName of ["bash", "check", "job_output", "mcp__hub__call"]) {
       const logged = await h.runDispatchLog(toolName, [{ type: "text", text: bigRead }]);
       const text = logged[0]?.type === "text" ? logged[0].text : "";
       expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(1024);
-      expect(text).toContain("1#abc| const v0 = 0;");
+      expect(text).toContain("src/app.ts (1-200/200)");
+      expect(text).toContain("2#abc|");
       expect(text).toContain("[ptc-kit: dispatch log truncated;");
     }
     expect(spillCalls).toBe(0);
 
-    // Non-read-only tools and errors stay untouched in dispatch logs.
-    const patchLogged = await h.runDispatchLog("patch", [{ type: "text", text: bigRead }]);
-    expect(patchLogged).toEqual([{ type: "text", text: bigRead }]);
+    // Preserved tools and errors stay untouched in dispatch logs.
+    for (const toolName of [
+      "patch",
+      "create_file",
+      "move_file",
+      "delete_file",
+      "apply_patch",
+      "write",
+      "edit",
+      "todo_write",
+      "ask_user_question",
+    ]) {
+      const kept = await h.runDispatchLog(toolName, [{ type: "text", text: bigRead }]);
+      expect(kept).toEqual([{ type: "text", text: bigRead }]);
+    }
     const errLogged = await h.runDispatchLog("read", [{ type: "text", text: bigRead }], true);
     expect(errLogged).toEqual([{ type: "text", text: bigRead }]);
 
-    // dispatchLogMaxBytes: 0 disables dispatch-log trimming.
+    // dispatchLogSummaryMaxBytes: 0 falls back to dispatchLogMaxBytes multi-line preview.
+    const fallbackSummary = makeBudgetHarness({ config: { dispatchLogSummaryMaxBytes: 0 } });
+    const fallbackRead = await fallbackSummary.runDispatchLog("read", [
+      { type: "text", text: bigRead },
+    ]);
+    const fallbackText = fallbackRead[0]?.type === "text" ? fallbackRead[0].text : "";
+    expect(Buffer.byteLength(fallbackText, "utf8")).toBeLessThanOrEqual(1024);
+    expect(fallbackText).toContain("2#abc|");
+
+    // dispatchLogMaxBytes: 0 disables all dispatch-log trimming.
     const disabled = makeBudgetHarness({ config: { dispatchLogMaxBytes: 0 } });
     const untouched = await disabled.runDispatchLog("read", [{ type: "text", text: bigRead }]);
     expect(untouched).toEqual([{ type: "text", text: bigRead }]);

@@ -2,8 +2,9 @@ import type { Context } from "@deepseek-ai/cordis";
 import { FsError } from "@deepseek-ai/dsh-fs";
 import type { FsInfo, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
-import type { GenericCallView } from "@deepseek-ai/dsh-tools";
+import type { DiffResultView, FileDiff, GenericCallView, ToolResult } from "@deepseek-ai/dsh-tools";
 import { runKit, sessionCwd } from "./kit.js";
+import { PATCH_DIFF_META_MAX_BYTES, computeBoundedHunkDiffs, diffsFromMeta } from "./patch-diff.js";
 import { PatchSandboxController } from "./sandbox.js";
 import type { FsEscalationArgs } from "./sandbox.js";
 
@@ -191,84 +192,10 @@ const PATCH_OP_SCHEMA = {
   ] as const,
 };
 
-function serializeOp(op: PatchOp, label: string): Record<string, unknown> {
-  if ("symbol" in op) {
-    if (op.symbol.trim().length === 0)
-      throw new ToolArgsError([`${label}.symbol must be non-empty`]);
-    return { mode: "symbol", symbol: op.symbol, lines: op.lines };
-  }
-  if ("beforeSymbol" in op) {
-    if (op.beforeSymbol.trim().length === 0)
-      throw new ToolArgsError([`${label}.beforeSymbol must be non-empty`]);
-    return { mode: "symbol_insert", side: "before", symbol: op.beforeSymbol, lines: op.lines };
-  }
-  if ("afterSymbol" in op) {
-    if (op.afterSymbol.trim().length === 0)
-      throw new ToolArgsError([`${label}.afterSymbol must be non-empty`]);
-    return { mode: "symbol_insert", side: "after", symbol: op.afterSymbol, lines: op.lines };
-  }
-  if ("from" in op) {
-    if (!REF_RE.test(op.from))
-      throw new ToolArgsError([
-        `${label}.from must match "line#hash" (e.g. "42#a7f"); got ${JSON.stringify(op.from)}`,
-      ]);
-    if (op.to !== undefined && !REF_RE.test(op.to))
-      throw new ToolArgsError([`${label}.to must match "line#hash"; got ${JSON.stringify(op.to)}`]);
-    return {
-      mode: "range",
-      from: op.from.toLowerCase(),
-      ...(op.to !== undefined ? { to: op.to.toLowerCase() } : {}),
-      lines: op.lines,
-    };
-  }
-  if ("before" in op) {
-    if (!REF_RE.test(op.before))
-      throw new ToolArgsError([
-        `${label}.before must match "line#hash"; got ${JSON.stringify(op.before)}`,
-      ]);
-    return { mode: "insert", side: "before", ref: op.before.toLowerCase(), lines: op.lines };
-  }
-  if ("after" in op) {
-    if (!REF_RE.test(op.after))
-      throw new ToolArgsError([
-        `${label}.after must match "line#hash"; got ${JSON.stringify(op.after)}`,
-      ]);
-    return { mode: "insert", side: "after", ref: op.after.toLowerCase(), lines: op.lines };
-  }
-  if ("find" in op) {
-    if (op.find.length === 0) throw new ToolArgsError([`${label}.find must be non-empty`]);
-    return {
-      mode: "find",
-      find: op.find,
-      replace: op.replace,
-      all: Boolean(op.all),
-      ...(op.in !== undefined ? { in: op.in } : {}),
-    };
-  }
-  throw new ToolArgsError([`${label}: unrecognized patch operation`]);
-}
-
-function normalizeFileSpecs(args: PatchArgs): FileEditsSpec[] {
-  if (!Array.isArray(args.files) || args.files.length === 0) {
-    throw new ToolArgsError(["files must be a non-empty array"]);
-  }
-  const seen = new Set<string>();
-  for (const entry of args.files) {
-    if (entry.path.trim().length === 0)
-      throw new ToolArgsError(["each files[] entry requires a non-empty path"]);
-    if (!Array.isArray(entry.edits) || entry.edits.length === 0)
-      throw new ToolArgsError([`files entry "${entry.path}" requires a non-empty edits array`]);
-    if (seen.has(entry.path))
-      throw new ToolArgsError([
-        `duplicate path "${entry.path}" in files[]; combine edits for the same file`,
-      ]);
-    seen.add(entry.path);
-  }
-  return args.files;
-}
-
 export function applyPatchTool(ctx: Context): void {
   const sandbox = new PatchSandboxController(ctx);
+  const diffsByArgs = new WeakMap<object, FileDiff[]>();
+
   ctx.tools.register(
     defineTool({
       name: "patch",
@@ -357,6 +284,14 @@ export function applyPatchTool(ctx: Context): void {
             .join("\n");
           return [{ type: "text", text: summary }];
         },
+        presentationMeta: (args, _value) => {
+          const key = typeof args === "object" && args !== null ? args : undefined;
+          const diffs = key ? diffsByArgs.get(key) : undefined;
+          if (key) diffsByArgs.delete(key);
+          return {
+            diffs: (diffs ?? []).map(({ path, oldText, newText }) => ({ path, oldText, newText })),
+          };
+        },
       },
       isConcurrencySafe: () => false,
       async execute(args: PatchArgs, exec) {
@@ -364,7 +299,6 @@ export function applyPatchTool(ctx: Context): void {
         const sandboxPolicy = await sandbox.resolvePolicy("patch", args, exec);
         const cwd = await sessionCwd(ctx, exec);
 
-        // Preflight: resolve, stat, read, and verify edit-intent for every target file.
         interface LoadedTarget {
           spec: FileEditsSpec;
           target: FsTarget;
@@ -390,8 +324,20 @@ export function applyPatchTool(ctx: Context): void {
               );
             }
             const editGuard = await ctx.waterfall("fs/edit-intent", target, exec, () => undefined);
+            if (editGuard !== undefined && editGuard.version !== info.version) {
+              throw new FsError(
+                `cannot patch "${target.displayPath}": file changed since it was read`,
+                "FS_STALE_VERSION",
+              );
+            }
             const version = editGuard?.version ?? info.version;
             const text = await ctx.fs.readText(target, exec.signal);
+            if (text.includes("\0")) {
+              throw new FsError(
+                `cannot patch "${target.displayPath}": binary file (contains NUL byte)`,
+                "FS_NOT_TEXT",
+              );
+            }
             return {
               spec,
               target,
@@ -401,6 +347,18 @@ export function applyPatchTool(ctx: Context): void {
             };
           }),
         );
+
+        const seenKeys = new Map<string, string>();
+        for (const item of loaded) {
+          const key = String(item.target.targetKey);
+          const prev = seenKeys.get(key);
+          if (prev !== undefined) {
+            throw new ToolArgsError([
+              `conflicting targets in files[]: "${item.spec.path}" resolves to the same path as "${prev}"`,
+            ]);
+          }
+          seenKeys.set(key, item.spec.path);
+        }
 
         const stageReq = {
           files: loaded.map((item) => ({
@@ -421,6 +379,8 @@ export function applyPatchTool(ctx: Context): void {
 
         const byPath = new Map(loaded.map((item) => [item.spec.path, item]));
         const affectedPaths: string[] = [];
+        const diffs: FileDiff[] = [];
+        let remainingDiffBytes = PATCH_DIFF_META_MAX_BYTES;
         if (!staged.skipped) {
           for (const summary of staged.files) {
             if (summary.afterContent === undefined) continue;
@@ -440,7 +400,20 @@ export function applyPatchTool(ctx: Context): void {
               exec,
             );
             affectedPaths.push(ctx.fs.processPath(item.target));
+            if (remainingDiffBytes > 0) {
+              const computed = computeBoundedHunkDiffs(
+                item.spec.path,
+                item.text,
+                summary.afterContent,
+                { maxBytes: remainingDiffBytes },
+              );
+              for (const d of computed.diffs) diffs.push(d);
+              remainingDiffBytes = Math.max(0, remainingDiffBytes - computed.bytes);
+            }
           }
+        }
+        if (diffs.length > 0) {
+          diffsByArgs.set(args, diffs);
         }
 
         return {
@@ -468,6 +441,88 @@ export function applyPatchTool(ctx: Context): void {
           ...(paths.length > 0 ? { locations: paths.map((p) => ({ path: p })) } : {}),
         };
       },
+      presentResult(_args: PatchArgs, result: ToolResult): DiffResultView | undefined {
+        if (result.isError) return undefined;
+        const diffs = diffsFromMeta(result.meta);
+        if (diffs === undefined) return undefined;
+        return { card: "diff", title: "Patch", diffs };
+      },
     }),
   );
+}
+
+function serializeOp(op: PatchOp, label: string): Record<string, unknown> {
+  if ("symbol" in op) {
+    if (op.symbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.symbol must be non-empty`]);
+    return { mode: "symbol", symbol: op.symbol, lines: op.lines };
+  }
+  if ("beforeSymbol" in op) {
+    if (op.beforeSymbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.beforeSymbol must be non-empty`]);
+    return { mode: "symbol_insert", side: "before", symbol: op.beforeSymbol, lines: op.lines };
+  }
+  if ("afterSymbol" in op) {
+    if (op.afterSymbol.trim().length === 0)
+      throw new ToolArgsError([`${label}.afterSymbol must be non-empty`]);
+    return { mode: "symbol_insert", side: "after", symbol: op.afterSymbol, lines: op.lines };
+  }
+  if ("from" in op) {
+    if (!REF_RE.test(op.from))
+      throw new ToolArgsError([
+        `${label}.from must match "line#hash" (e.g. "42#a7f"); got ${JSON.stringify(op.from)}`,
+      ]);
+    if (op.to !== undefined && !REF_RE.test(op.to))
+      throw new ToolArgsError([`${label}.to must match "line#hash"; got ${JSON.stringify(op.to)}`]);
+    return {
+      mode: "range",
+      from: op.from.toLowerCase(),
+      ...(op.to !== undefined ? { to: op.to.toLowerCase() } : {}),
+      lines: op.lines,
+    };
+  }
+  if ("before" in op) {
+    if (!REF_RE.test(op.before))
+      throw new ToolArgsError([
+        `${label}.before must match "line#hash"; got ${JSON.stringify(op.before)}`,
+      ]);
+    return { mode: "insert", side: "before", ref: op.before.toLowerCase(), lines: op.lines };
+  }
+  if ("after" in op) {
+    if (!REF_RE.test(op.after))
+      throw new ToolArgsError([
+        `${label}.after must match "line#hash"; got ${JSON.stringify(op.after)}`,
+      ]);
+    return { mode: "insert", side: "after", ref: op.after.toLowerCase(), lines: op.lines };
+  }
+  if ("find" in op) {
+    if (op.find.length === 0) throw new ToolArgsError([`${label}.find must be non-empty`]);
+    return {
+      mode: "find",
+      find: op.find,
+      replace: op.replace,
+      all: Boolean(op.all),
+      ...(op.in !== undefined ? { in: op.in } : {}),
+    };
+  }
+  throw new ToolArgsError([`${label}: unrecognized patch operation`]);
+}
+
+function normalizeFileSpecs(args: PatchArgs): FileEditsSpec[] {
+  if (!Array.isArray(args.files) || args.files.length === 0) {
+    throw new ToolArgsError(["files must be a non-empty array"]);
+  }
+  const seen = new Set<string>();
+  for (const entry of args.files) {
+    if (entry.path.trim().length === 0)
+      throw new ToolArgsError(["each files[] entry requires a non-empty path"]);
+    if (!Array.isArray(entry.edits) || entry.edits.length === 0)
+      throw new ToolArgsError([`files entry "${entry.path}" requires a non-empty edits array`]);
+    if (seen.has(entry.path))
+      throw new ToolArgsError([
+        `duplicate path "${entry.path}" in files[]; combine edits for the same file`,
+      ]);
+    seen.add(entry.path);
+  }
+  return args.files;
 }
