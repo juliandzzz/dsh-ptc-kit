@@ -2,7 +2,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { FsError } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { runKitJson, sessionCwd } from "./kit.js";
+import { hostPath, runKit, sessionCwd } from "./kit.js";
 
 interface RawOutlineItem {
   kind: string;
@@ -109,12 +109,12 @@ function formatOutline(
   ].join("\n");
 }
 
-export function applyOutlineTool(ctx: Context, binary: string): void {
+export function applyOutlineTool(ctx: Context): void {
   ctx.tools.register(
     defineTool({
       name: "outline",
       description:
-        "Extract a structural outline with line#hash spans for a single file (55 languages/formats: code, build scripts, config, Markdown, Typst, LaTeX). Unsupported extensions resolve cleanly with supported: false. Pass atLine to resolve the innermost enclosing declaration for a line number.",
+        "Extract a structural outline with line#hash spans for code and documents, including Coq/Rocq, Isabelle, TLA+, and SMT-LIB 2. Unsupported extensions return supported: false. Pass atLine to find the innermost declaration enclosing a line.",
       parameters: {
         path: { type: "string", required: true, description: "Single file path to outline." },
         depth: { type: "integer", description: "Maximum nesting depth (0 = top-level only)." },
@@ -176,14 +176,18 @@ export function applyOutlineTool(ctx: Context, binary: string): void {
             "FS_NOT_REGULAR_FILE",
           );
         }
-        const processPath = ctx.fs.processPath(target);
-        const kitArgs = ["outline", "--json"];
-        if (args.depth !== undefined) kitArgs.push("--depth", String(args.depth));
-        if (args.public) kitArgs.push("--public");
-        if (args.fields) kitArgs.push("--fields");
-        kitArgs.push("--", processPath);
-
-        const parsed = await runKitJson<RawOutlineResponse>(binary, kitArgs, {
+        const processPath = hostPath(ctx, ctx.fs.processPath(target));
+        const source =
+          processPath === undefined
+            ? { path: target.displayPath, text: await ctx.fs.readText(target, exec.signal) }
+            : { path: processPath };
+        const req = {
+          ...source,
+          ...(args.depth !== undefined ? { depth: args.depth } : {}),
+          public: args.public ?? false,
+          fields: args.fields ?? false,
+        };
+        const parsed = await runKit<RawOutlineResponse>("outline", req, {
           cwd,
           signal: exec.signal,
           caller: "outline",

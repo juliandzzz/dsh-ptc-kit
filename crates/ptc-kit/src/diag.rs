@@ -1,7 +1,7 @@
 //! Diagnostic error-window slicing and multi-toolchain location extraction.
 //!
 //! Extracts one bounded diagnostics window anchored on the first error line,
-//! plus `path:line[:col]` locations from 15 toolchain parsers using fast
+//! plus `path:line[:col]` locations from 19 toolchain parsers using fast
 //! hand-written scanners.
 
 use std::borrow::Cow;
@@ -209,26 +209,34 @@ fn colon_after_spaces(bytes: &[u8], start: usize) -> bool {
 
 fn extract_locations(text: &str, tool: Tool) -> Vec<CheckLocation> {
     let stripped = strip_ansi(text);
+    if tool == Tool::Tla {
+        return tla_locations(&stripped);
+    }
     let mut locations: Vec<CheckLocation> = Vec::new();
     for line in stripped.split('\n') {
         let Some(raw) = tool.parse(line) else {
             continue;
         };
-        let Some(location) = normalize_location(raw) else {
-            continue;
-        };
-        if locations
-            .iter()
-            .any(|seen| seen.path == location.path && seen.line == location.line)
-        {
-            continue;
-        }
-        locations.push(location);
-        if locations.len() == MAX_LOCATIONS {
+        if push_location(&mut locations, raw, tool) {
             break;
         }
     }
     locations
+}
+
+/// Normalize, dedupe by `path`+`line`, and report whether the cap is reached.
+fn push_location(locations: &mut Vec<CheckLocation>, raw: RawLoc, tool: Tool) -> bool {
+    let Some(location) = normalize_location(raw, tool) else {
+        return false;
+    };
+    if locations
+        .iter()
+        .any(|seen| seen.path == location.path && seen.line == location.line)
+    {
+        return false;
+    }
+    locations.push(location);
+    locations.len() == MAX_LOCATIONS
 }
 
 /// Drop ANSI `ESC [ ... letter` control sequences before scanning.
@@ -302,6 +310,10 @@ enum Tool {
     Cmake,
     Terraform,
     Ocaml,
+    Coq,
+    Isabelle,
+    Tla,
+    Smtlib2,
     Generic,
 }
 
@@ -322,6 +334,10 @@ impl Tool {
             "cmake" => Self::Cmake,
             "terraform" => Self::Terraform,
             "ocaml" => Self::Ocaml,
+            "coq" => Self::Coq,
+            "isabelle" => Self::Isabelle,
+            "tla" => Self::Tla,
+            "smtlib2" => Self::Smtlib2,
             "generic" => Self::Generic,
             _ => return None,
         })
@@ -384,6 +400,24 @@ impl Tool {
         {
             return Self::Ocaml;
         }
+        if ["coqc", "coqtop", "coq_makefile", "rocq", "rocqc"]
+            .iter()
+            .any(|word| has_word(command, word))
+        {
+            return Self::Coq;
+        }
+        if has_word(command, "isabelle") {
+            return Self::Isabelle;
+        }
+        if ["sany", "tlc", "tla2sany", "tla2tools", "tlc2"]
+            .iter()
+            .any(|word| has_word(command, word))
+        {
+            return Self::Tla;
+        }
+        if ["z3", "cvc5"].iter().any(|word| has_word(command, word)) {
+            return Self::Smtlib2;
+        }
         Self::Generic
     }
 
@@ -403,7 +437,26 @@ impl Tool {
             Self::Cmake => cmake_loc(line),
             Self::Terraform => terraform_loc(line),
             Self::Ocaml => quoted_file_line_loc(line),
+            Self::Coq => coq_loc(line),
+            Self::Isabelle => isabelle_loc(line),
+            // SANY/TLC need the parsed-file map; see `tla_locations`.
+            Self::Tla => None,
+            Self::Smtlib2 => smtlib2_loc(line),
             Self::Generic => generic_loc(line),
+        }
+    }
+
+    /// Relative extension each parser owns outside the outline language list.
+    fn accepts_source_extension(self, path: &str) -> bool {
+        let Some(extension) = extension(path) else {
+            return false;
+        };
+        match self {
+            Self::Coq => extension == "v",
+            Self::Isabelle => extension == "thy",
+            Self::Tla => extension == "tla",
+            Self::Smtlib2 => extension == "smt2",
+            _ => false,
         }
     }
 }
@@ -503,6 +556,268 @@ fn latex_loc(line: &str) -> Option<RawLoc> {
         Tail::LineOnly,
         "",
     )
+}
+/// `File "path.v", line N, characters A-B:` emitted by `coqc` and Rocq.
+fn coq_loc(line: &str) -> Option<RawLoc> {
+    let marker = "File \"";
+    let mut search = 0;
+    while let Some(found) = line[search..].find(marker) {
+        let start = search + found + marker.len();
+        search = start;
+        let Some(quote) = line[start..].find('"') else {
+            continue;
+        };
+        let end = start + quote;
+        if !line[start..end].ends_with(".v") {
+            continue;
+        }
+        let Some(rest) = line
+            .get(end + 1..)
+            .and_then(|rest| rest.strip_prefix(", line "))
+        else {
+            continue;
+        };
+        let Some((line_no, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(", characters "))
+        else {
+            continue;
+        };
+        let Some((column, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest.get(used..).and_then(|rest| rest.strip_prefix('-')) else {
+            continue;
+        };
+        let Some((_, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        if rest.get(used..).is_none_or(|tail| !tail.starts_with(':')) {
+            continue;
+        }
+        return Some(RawLoc {
+            path: line[start..end].to_string(),
+            line_no,
+            col: Some(column + 1),
+        });
+    }
+    None
+}
+
+/// `(line N of "path.thy")` emitted by Isabelle.
+fn isabelle_loc(line: &str) -> Option<RawLoc> {
+    let bytes = line.as_bytes();
+    let marker = "line ";
+    let mut search = 0;
+    while let Some(found) = line[search..].find(marker) {
+        let at = search + found;
+        search = at + marker.len();
+        if at > 0 && is_word_byte(bytes[at - 1]) {
+            continue;
+        }
+        let Some(rest) = line.get(at + marker.len()..) else {
+            continue;
+        };
+        let Some((line_no, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(" of \""))
+        else {
+            continue;
+        };
+        let Some(quote) = rest.find('"') else {
+            continue;
+        };
+        if quote == 0 {
+            continue;
+        }
+        return Some(RawLoc {
+            path: rest[..quote].to_string(),
+            line_no,
+            col: None,
+        });
+    }
+    None
+}
+
+/// Build locations for SANY/TLC output.
+///
+/// SANY and TLC print `line N, col C ... of module M` (SANY `Location.toString`)
+/// or `Line N, column C ... in M` (TLC `CallStack`), never a path. Resolve `M`
+/// only through an earlier `Parsing file P`/`Parsing module M in file P` record;
+/// SANY enforces top-level module names equal file stems (`ParseUnit`).
+fn tla_locations(text: &str) -> Vec<CheckLocation> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut locations: Vec<CheckLocation> = Vec::new();
+    for line in text.split('\n') {
+        if let Some((module, path)) = tla_parsed_file(line) {
+            match files
+                .iter_mut()
+                .find(|(seen, _)| seen.as_str() == module.as_str())
+            {
+                Some(entry) => entry.1 = path,
+                None => files.push((module, path)),
+            }
+            continue;
+        }
+        let Some((module, line_no, col)) = tla_line_loc(line) else {
+            continue;
+        };
+        let Some((_, path)) = files
+            .iter()
+            .find(|(seen, _)| seen.as_str() == module.as_str())
+        else {
+            continue;
+        };
+        let raw = RawLoc {
+            path: path.clone(),
+            line_no,
+            col: Some(col),
+        };
+        if push_location(&mut locations, raw, Tool::Tla) {
+            break;
+        }
+    }
+    locations
+}
+
+fn tla_parsed_file(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("Parsing module ") {
+        let end = scan_run(rest.as_bytes(), 0, &|byte| is_word_byte(byte));
+        if end == 0 {
+            return None;
+        }
+        let module = rest[..end].to_string();
+        let path = rest.get(end..)?.strip_prefix(" in file ")?.trim();
+        return Some((module, tla_path(path)?));
+    }
+    let rest = trimmed.strip_prefix("Parsing file ")?;
+    let path = tla_path(rest)?;
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (module, _) = name.rsplit_once('.')?;
+    Some((module.to_string(), path))
+}
+
+fn tla_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if extension(trimmed).is_some_and(|extension| extension == "tla") {
+        return Some(trimmed.to_string());
+    }
+    let at = trimmed.find(" (")?;
+    let candidate = trimmed[..at].trim_end();
+    if extension(candidate).is_some_and(|extension| extension == "tla") {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn tla_line_loc(line: &str) -> Option<(String, usize, usize)> {
+    tla_sany_loc(line).or_else(|| tla_tlc_loc(line))
+}
+
+fn tla_sany_loc(line: &str) -> Option<(String, usize, usize)> {
+    tla_range(line, "line ", ", col ", " of module ")
+}
+
+fn tla_tlc_loc(line: &str) -> Option<(String, usize, usize)> {
+    tla_range(line, "Line ", ", column ", " in ")
+}
+
+fn tla_range(
+    line: &str,
+    line_label: &str,
+    col_label: &str,
+    module_label: &str,
+) -> Option<(String, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut search = 0;
+    while let Some(found) = line[search..].find(line_label) {
+        let at = search + found;
+        search = at + line_label.len();
+        if at > 0 && is_word_byte(bytes[at - 1]) {
+            continue;
+        }
+        let Some(rest) = line.get(at + line_label.len()..) else {
+            continue;
+        };
+        let Some((line_no, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(col_label))
+        else {
+            continue;
+        };
+        let Some((col, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(" to line "))
+        else {
+            continue;
+        };
+        let Some((_, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(col_label))
+        else {
+            continue;
+        };
+        let Some((_, used)) = digits_at(rest.as_bytes(), 0) else {
+            continue;
+        };
+        let Some(module) = rest
+            .get(used..)
+            .and_then(|rest| rest.strip_prefix(module_label))
+        else {
+            continue;
+        };
+        let end = scan_run(module.as_bytes(), 0, &|byte| is_word_byte(byte));
+        if end == 0 {
+            continue;
+        }
+        return Some((module[..end].to_string(), line_no, col));
+    }
+    None
+}
+
+/// `(error "Parse Error: path.smt2:line.col: ...")` emitted by cvc5.
+fn smtlib2_loc(line: &str) -> Option<RawLoc> {
+    let marker = "Parse Error: ";
+    let at = line.find(marker)?;
+    let rest = line.get(at + marker.len()..)?;
+    let bytes = rest.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b':'
+            && let Some((line_no, after_line)) = digits_at(bytes, cursor + 1)
+            && bytes.get(after_line) == Some(&b'.')
+            && let Some((col, after_col)) = digits_at(bytes, after_line + 1)
+            && bytes.get(after_col) == Some(&b':')
+        {
+            let path = rest[..cursor].trim();
+            if !path.is_empty() {
+                return Some(RawLoc {
+                    path: path.to_string(),
+                    line_no,
+                    col: Some(col),
+                });
+            }
+        }
+        cursor += 1;
+    }
+    None
 }
 
 /// `path(line,col): error|warning XX####`.
@@ -1025,7 +1340,7 @@ fn is_check_source_path(path: &str) -> bool {
     is_known_source_file(path) || path.contains('/')
 }
 
-fn normalize_location(raw: RawLoc) -> Option<CheckLocation> {
+fn normalize_location(raw: RawLoc, tool: Tool) -> Option<CheckLocation> {
     let path = raw.path;
     if path.is_empty() {
         return None;
@@ -1033,7 +1348,9 @@ fn normalize_location(raw: RawLoc) -> Option<CheckLocation> {
     if path.starts_with("node:") || path.contains("<anonymous>") || path.contains("node_modules/") {
         return None;
     }
-    if path.contains("://") || !is_check_source_path(&path) {
+    if path.contains("://")
+        || !(is_check_source_path(&path) || tool.accepts_source_extension(&path))
+    {
         return None;
     }
     if raw.line_no < 1 {

@@ -1,0 +1,3 @@
+[build]
+# Reuse the pre-workspace Cargo target directory and the standalone CLI path.
+target-dir = "crates/ptc-kit/target"

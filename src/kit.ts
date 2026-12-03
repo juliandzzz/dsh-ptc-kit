@@ -1,29 +1,27 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@deepseek-ai/cordis";
 import type { ToolExecution } from "@deepseek-ai/dsh-tools";
 import type {} from "@deepseek-ai/dsh-working-directory";
 
-const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
-const MAX_STDERR_BYTES = 256 * 1024;
+const require = createRequire(import.meta.url);
+const addonPath = fileURLToPath(new URL("../lib/ptc-kit.node", import.meta.url));
 
-export function resolveKitBinary(configured?: string): string {
-  if (configured !== undefined && configured.trim().length > 0) {
-    return expandTilde(configured.trim());
-  }
-  const candidates = [
-    resolve(PACKAGE_ROOT, "crates/ptc-kit/target/release/ptc-kit"),
-    resolve(PACKAGE_ROOT, "crates/ptc-kit/target/debug/ptc-kit"),
-    resolve(homedir(), ".local/bin/ptc-kit"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return "ptc-kit";
+type Operation = "read" | "glob" | "grep" | "outline" | "stagePatch" | "diag";
+
+interface NativeCancellation {
+  abort(): void;
+}
+
+interface NativeAddon {
+  Cancellation: new () => NativeCancellation;
+  execute(
+    input: { operation: Operation; request: object },
+    cwd: string,
+    cancellation: NativeCancellation,
+  ): Promise<unknown>;
 }
 
 export function expandTilde(input: string): string {
@@ -43,104 +41,53 @@ export async function sessionCwd(ctx: Context, exec: ToolExecution): Promise<str
   return process.cwd();
 }
 
-export function resolveToolPath(rawPath: string, cwd: string): string {
-  const expanded = expandTilde(rawPath);
-  return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+export function hostPath(ctx: Context, path: string): string | undefined {
+  return isAbsolute(path) && ctx.fs.processPathFromHostPath(path) === path ? path : undefined;
 }
 
-export interface RunKitOptions {
+export function assertHostSearch(ctx: Context, cwd: string, path: string | undefined): void {
+  if (
+    !isAbsolute(cwd) ||
+    hostPath(ctx, resolve(cwd)) === undefined ||
+    hostPath(ctx, resolve(cwd, path ?? ".")) === undefined
+  ) {
+    throw new Error("native search requires a host-backed filesystem");
+  }
+}
+
+interface RunKitOptions {
   cwd: string;
-  stdin?: string;
   signal?: AbortSignal;
   caller: string;
 }
 
-export function runKitJson<T>(
-  binary: string,
-  args: readonly string[],
-  opts: RunKitOptions,
+export async function runKit<T>(
+  operation: Operation,
+  request: object,
+  { cwd, signal, caller }: RunKitOptions,
 ): Promise<T> {
-  return new Promise<T>((resolvePromise, rejectPromise) => {
-    if (opts.signal?.aborted) {
-      rejectPromise(new Error(`${opts.caller}: aborted`));
-      return;
-    }
-    const child = spawn(binary, args, {
-      cwd: opts.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+  const abortError = () => new Error(`${caller}: aborted`);
+  if (signal?.aborted) throw abortError();
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let stdoutOverflow = false;
-    let settled = false;
+  const addon = require(addonPath) as NativeAddon;
+  const cancellation = new addon.Cancellation();
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => {
+    cancellation.abort();
+    aborted.reject(abortError());
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
 
-    const finish = (err: Error | null, value?: T): void => {
-      if (settled) return;
-      settled = true;
-      opts.signal?.removeEventListener("abort", onAbort);
-      if (err !== null) rejectPromise(err);
-      else resolvePromise(value as T);
-    };
-
-    const onAbort = (): void => {
-      child.kill("SIGTERM");
-      finish(new Error(`${opts.caller}: aborted`));
-    };
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_STDOUT_BYTES) {
-        stdoutOverflow = true;
-        child.kill("SIGTERM");
-        return;
-      }
-      stdoutChunks.push(chunk);
-    });
-
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderrBytes < MAX_STDERR_BYTES) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
-    });
-
-    child.on("error", (err) => {
-      finish(new Error(`${opts.caller}: failed to run ptc-kit (${binary}): ${err.message}`));
-    });
-
-    child.on("close", (code, signal) => {
-      if (stdoutOverflow) {
-        finish(new Error(`${opts.caller}: ptc-kit output exceeded ${MAX_STDOUT_BYTES} bytes`));
-        return;
-      }
-      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
-      if (code !== 0) {
-        const detail =
-          stderrText || stdoutText.trim() || (signal ? `killed by ${signal}` : `exit ${code}`);
-        finish(new Error(`${opts.caller}: ${detail}`));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdoutText) as T;
-        finish(null, parsed);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        finish(new Error(`${opts.caller}: invalid JSON from ptc-kit: ${msg}`));
-      }
-    });
-
-    if (opts.stdin !== undefined) {
-      child.stdin.end(opts.stdin, "utf8");
-    } else {
-      child.stdin.end();
-    }
-  });
+  try {
+    const work = addon.execute({ operation, request }, cwd, cancellation);
+    return (await Promise.race([work, aborted.promise])) as T;
+  } catch (error) {
+    if (signal?.aborted) throw abortError();
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`${caller}: ${detail}`, { cause: error });
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /** 3-hex UTF-16 FNV-1a line hash matching ptc-kit::hash::line_hash. */

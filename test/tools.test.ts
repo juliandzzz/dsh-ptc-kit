@@ -7,7 +7,7 @@ import { FsTargetKey, FsVersion } from "@deepseek-ai/dsh-fs";
 import type { FsInfo, FsObservation, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
 import type { ShellExecRequest, ShellExecSpec, ShellRunResult } from "@deepseek-ai/dsh-shell";
 import type { ToolDefinition, ToolRunContext } from "@deepseek-ai/dsh-tools";
-import { Config, apply, applyPromptGuidance, lineHash, resolveKitBinary } from "../src/index.js";
+import { Config, apply, applyPromptGuidance, lineHash } from "../src/index.js";
 import type { AssembleContext, PromptPresentation } from "@deepseek-ai/dsh-system-prompt";
 
 interface Harness {
@@ -17,7 +17,7 @@ interface Harness {
   call: <T = unknown>(name: string, args: unknown) => Promise<T>;
 }
 
-function createHarness(): Harness {
+function createHarness(hostBacked = true): Harness {
   const dir = mkdtempSync(join(tmpdir(), "dsh-ptc-kit-test-"));
   const tools = new Map<string, ToolDefinition>();
   const observed: Array<{ path: string; observation: FsObservation }> = [];
@@ -37,6 +37,9 @@ function createHarness(): Harness {
     },
     processPath(target: FsTarget): string {
       return String(target.targetKey);
+    },
+    processPathFromHostPath(path: string): string | undefined {
+      return hostBacked && isAbsolute(path) ? resolve(path) : undefined;
     },
     async stat(target: FsTarget): Promise<FsInfo | undefined> {
       const abs = String(target.targetKey);
@@ -136,7 +139,7 @@ function createHarness(): Harness {
     },
   };
 
-  apply(mockCtx as never, { binaryPath: resolveKitBinary() });
+  apply(mockCtx as never, {});
 
   const call = async <T = unknown>(name: string, args: unknown): Promise<T> => {
     const tool = tools.get(name);
@@ -161,6 +164,25 @@ describe("dsh-ptc-kit plugin", () => {
 
   afterEach(() => {
     rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it("uses the filesystem service for virtual single-file reads and outlines", async () => {
+    const virtual = createHarness(false);
+    try {
+      writeFileSync(join(virtual.dir, "sample.rs"), "pub fn sample() {}\n");
+      await expect(virtual.call("read", { path: "sample.rs" })).resolves.toMatchObject({
+        text: "pub fn sample() {}",
+      });
+      await expect(virtual.call("outline", { path: "sample.rs" })).resolves.toMatchObject({
+        supported: true,
+        items: [{ name: "sample" }],
+      });
+      await expect(virtual.call("grep", { pattern: "sample" })).rejects.toThrow(
+        "native search requires a host-backed filesystem",
+      );
+    } finally {
+      rmSync(virtual.dir, { recursive: true, force: true });
+    }
   });
 
   it("registers all 6 tools with expected concurrency safety flags", () => {
@@ -366,6 +388,17 @@ describe("dsh-ptc-kit plugin", () => {
     for (const [k, v] of Object.entries(fail)) {
       expect(v, `check field ${k} must be lossless JSON (no undefined)`).not.toBeUndefined();
     }
+  });
+
+  it("routes explicit Coq diagnostics and byte limits through the addon", async () => {
+    const result = await h.call<{ diagnostics: string; locations: unknown[] }>("check", {
+      command:
+        "printf '%s\\n' 'File \"proof.v\", line 12, characters 3-7:' 'Error: expected a proof term' >&2; exit 1",
+      tool: "coq",
+      maxChars: 42,
+    });
+    expect(result.locations).toMatchObject([{ path: "proof.v", line: 12 }]);
+    expect(result.diagnostics.length).toBeLessThanOrEqual(42);
   });
 });
 

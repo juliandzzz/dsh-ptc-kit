@@ -3,6 +3,7 @@
 pub mod build_script;
 pub mod c_cpp;
 pub mod csharp;
+pub mod formal;
 pub mod functional;
 pub mod go;
 pub mod infra_config;
@@ -92,10 +93,15 @@ pub enum Language {
     R,
     Wgsl,
     Glsl,
+    // Tier 4: Formal
+    Coq,
+    Isabelle,
+    TlaPlus,
+    SmtLib2,
 }
 
 impl Language {
-    pub const ALL: [Language; 55] = [
+    pub const ALL: [Language; 59] = [
         Self::Markdown,
         Self::Yaml,
         Self::Toml,
@@ -151,6 +157,10 @@ impl Language {
         Self::R,
         Self::Wgsl,
         Self::Glsl,
+        Self::Coq,
+        Self::Isabelle,
+        Self::TlaPlus,
+        Self::SmtLib2,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -210,6 +220,10 @@ impl Language {
             Self::R => "r",
             Self::Wgsl => "wgsl",
             Self::Glsl => "glsl",
+            Self::Coq => "coq",
+            Self::Isabelle => "isabelle",
+            Self::TlaPlus => "tla",
+            Self::SmtLib2 => "smt2",
         }
     }
 
@@ -224,7 +238,7 @@ impl Language {
 
     pub const fn grammar_id(self) -> Option<GrammarId> {
         match self {
-            Self::Markdown | Self::Lean => None,
+            Self::Markdown | Self::Lean | Self::Coq | Self::Isabelle => None,
             Self::Yaml => Some(GrammarId::Yaml),
             Self::Toml => Some(GrammarId::Toml),
             Self::Json => Some(GrammarId::Json),
@@ -278,6 +292,8 @@ impl Language {
             Self::R => Some(GrammarId::R),
             Self::Wgsl => Some(GrammarId::Wgsl),
             Self::Glsl => Some(GrammarId::Glsl),
+            Self::TlaPlus => Some(GrammarId::TlaPlus),
+            Self::SmtLib2 => Some(GrammarId::SmtLib2),
         }
     }
 
@@ -318,6 +334,10 @@ impl Language {
             "cs" => Some(Self::CSharp),
             "typ" => Some(Self::Typst),
             "lean" => Some(Self::Lean),
+            "v" => Some(Self::Coq),
+            "thy" => Some(Self::Isabelle),
+            "tla" => Some(Self::TlaPlus),
+            "smt2" => Some(Self::SmtLib2),
             "java" => Some(Self::Java),
             "swift" => Some(Self::Swift),
             "sh" | "bash" | "zsh" => Some(Self::Bash),
@@ -531,6 +551,8 @@ pub fn extract_source(
         let nodes = match language {
             Language::Markdown => markdown::extract(&ctx),
             Language::Lean => lean::extract(&ctx),
+            Language::Coq => formal::coq::extract(&ctx),
+            Language::Isabelle => formal::isabelle::extract(&ctx),
             _ => unreachable!(),
         };
         return Ok(ExtractedSource {
@@ -544,13 +566,14 @@ pub fn extract_source(
     parser
         .set_language(&ts_lang)
         .map_err(|e| format!("failed to set tree-sitter language {:?}: {e}", language))?;
-    let tree = parser
-        .parse(source, None)
+    let tree = crate::cancel::parse(&mut parser, source)
         .ok_or_else(|| format!("tree-sitter returned no parse tree for {:?}", language))?;
 
     let error_count = count_errors(tree.root_node());
     let nodes = match language {
-        Language::Markdown | Language::Lean => unreachable!(),
+        Language::Markdown | Language::Lean | Language::Coq | Language::Isabelle => {
+            unreachable!()
+        }
         Language::Yaml | Language::Toml | Language::Json => structured::extract(&tree, &ctx),
         Language::Rust => rust::extract(&tree, &ctx),
         Language::TypeScript | Language::Tsx | Language::JavaScript => ts_js::extract(&tree, &ctx),
@@ -561,6 +584,8 @@ pub fn extract_source(
         Language::Java => java::extract(&tree, &ctx),
         Language::Swift => swift::extract(&tree, &ctx),
         Language::Typst => typst::extract(&tree, &ctx),
+        Language::TlaPlus => formal::tla_plus::extract(&tree, &ctx),
+        Language::SmtLib2 => formal::smtlib::extract(&tree, &ctx),
         Language::Bash
         | Language::Just
         | Language::Make

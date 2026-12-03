@@ -1,5 +1,6 @@
 //! Stateless single-file structural outline engine for LLM/PTC coding workflows.
 
+pub mod cancel;
 pub mod format;
 pub mod diag;
 pub mod fs_ops;

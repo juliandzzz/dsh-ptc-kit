@@ -19,7 +19,7 @@ use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch}
 use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 
-use crate::fs_ops::resolve_abs;
+use crate::cancel;
 use crate::hash::line_hash;
 
 const DEFAULT_MAX_GLOB_RESULTS: usize = 2000;
@@ -207,6 +207,7 @@ fn map_io_error(display: &str, err: std::io::Error) -> (Option<String>, String) 
 }
 
 struct GlobCollector<'a> {
+    cancelled: Option<&'a AtomicBool>,
     abs_root: &'a Path,
     cwd: Option<&'a Path>,
     matcher: &'a GlobSet,
@@ -214,6 +215,7 @@ struct GlobCollector<'a> {
 }
 
 struct GlobVisitor<'a> {
+    cancelled: Option<&'a AtomicBool>,
     abs_root: &'a Path,
     cwd: Option<&'a Path>,
     matcher: &'a GlobSet,
@@ -224,6 +226,7 @@ struct GlobVisitor<'a> {
 impl<'s> ParallelVisitorBuilder<'s> for GlobCollector<'s> {
     fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
         Box::new(GlobVisitor {
+            cancelled: self.cancelled,
             abs_root: self.abs_root,
             cwd: self.cwd,
             matcher: self.matcher,
@@ -235,6 +238,9 @@ impl<'s> ParallelVisitorBuilder<'s> for GlobCollector<'s> {
 
 impl ParallelVisitor for GlobVisitor<'_> {
     fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
+        if cancel::is_set(self.cancelled) {
+            return WalkState::Quit;
+        }
         let Ok(entry) = entry else {
             return WalkState::Continue;
         };
@@ -273,6 +279,11 @@ impl Drop for GlobVisitor<'_> {
 }
 
 pub fn glob_files(req: &GlobRequest) -> GlobResponse {
+    glob_files_at(req, std::env::current_dir().ok().as_deref())
+}
+
+/// Search relative to a caller-supplied working directory, never changing the process cwd.
+pub fn glob_files_at(req: &GlobRequest, cwd: Option<&Path>) -> GlobResponse {
     let matcher = match compile_relative_glob(&req.pattern) {
         Ok(m) => m,
         Err(msg) => {
@@ -288,13 +299,12 @@ pub fn glob_files(req: &GlobRequest) -> GlobResponse {
         }
     };
 
-    let cwd = std::env::current_dir().ok();
     let raw_root = req.path.as_deref().unwrap_or(".");
-    let abs_root = resolve_abs(Path::new(raw_root));
+    let abs_root = cwd.map_or_else(|| Path::new(raw_root).to_owned(), |base| base.join(raw_root));
     let display_root = if req.path.is_none() {
         ".".to_string()
     } else {
-        to_display_path(&abs_root, cwd.as_deref())
+        to_display_path(&abs_root, cwd)
     };
 
     let meta = match std::fs::metadata(&abs_root) {
@@ -325,9 +335,11 @@ pub fn glob_files(req: &GlobRequest) -> GlobResponse {
     }
 
     let shared: Mutex<Vec<(SystemTime, String)>> = Mutex::new(Vec::new());
+    let cancelled = cancel::flag();
     let mut collector = GlobCollector {
+        cancelled: cancelled.as_deref(),
         abs_root: &abs_root,
-        cwd: cwd.as_deref(),
+        cwd,
         matcher: &matcher,
         shared: &shared,
     };
@@ -364,6 +376,7 @@ fn make_searcher() -> Searcher {
 }
 
 struct HashedSink<'a> {
+    cancelled: Option<&'a AtomicBool>,
     display_path: &'a str,
     max_matches: usize,
     total_found: &'a AtomicUsize,
@@ -375,6 +388,9 @@ impl Sink for HashedSink<'_> {
     type Error = std::io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        if cancel::is_set(self.cancelled) {
+            return Ok(false);
+        }
         let raw = mat.bytes();
         let line_bytes = raw.strip_suffix(b"\n").unwrap_or(raw);
         let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
@@ -402,6 +418,7 @@ impl Sink for HashedSink<'_> {
 }
 
 struct GrepPlan<'a> {
+    cancelled: Option<&'a AtomicBool>,
     matcher: &'a grep_regex::RegexMatcher,
     max_file_bytes: u64,
     max_matches: usize,
@@ -423,6 +440,7 @@ fn search_single_file(
         return;
     }
     let mut sink = HashedSink {
+        cancelled: plan.cancelled,
         display_path,
         max_matches: plan.max_matches,
         total_found: plan.total_found,
@@ -466,7 +484,7 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepCollector<'s> {
 
 impl ParallelVisitor for GrepVisitor<'_> {
     fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
-        if self.plan.truncated.load(Ordering::Relaxed) {
+        if self.plan.truncated.load(Ordering::Relaxed) || cancel::is_set(self.plan.cancelled) {
             return WalkState::Quit;
         }
         let Ok(entry) = entry else {
@@ -489,7 +507,7 @@ impl ParallelVisitor for GrepVisitor<'_> {
         }
         let disp = to_display_path(entry.path(), self.cwd);
         search_single_file(self.plan, &mut self.searcher, entry.path(), &disp, &mut self.local);
-        if self.plan.truncated.load(Ordering::Relaxed) {
+        if self.plan.truncated.load(Ordering::Relaxed) || cancel::is_set(self.plan.cancelled) {
             WalkState::Quit
         } else {
             WalkState::Continue
@@ -508,6 +526,11 @@ impl Drop for GrepVisitor<'_> {
 }
 
 pub fn grep_lines(req: &GrepRequest) -> GrepResponse {
+    grep_lines_at(req, std::env::current_dir().ok().as_deref())
+}
+
+/// Search relative to a caller-supplied working directory, never changing the process cwd.
+pub fn grep_lines_at(req: &GrepRequest, cwd: Option<&Path>) -> GrepResponse {
     if req.pattern.is_empty() {
         return GrepResponse {
             ok: false,
@@ -553,9 +576,8 @@ pub fn grep_lines(req: &GrepRequest) -> GrepResponse {
         _ => None,
     };
 
-    let cwd = std::env::current_dir().ok();
     let raw_root = req.path.as_deref().unwrap_or(".");
-    let abs_root = resolve_abs(Path::new(raw_root));
+    let abs_root = cwd.map_or_else(|| Path::new(raw_root).to_owned(), |base| base.join(raw_root));
     let meta = match std::fs::metadata(&abs_root) {
         Ok(m) => m,
         Err(e) => {
@@ -574,7 +596,9 @@ pub fn grep_lines(req: &GrepRequest) -> GrepResponse {
     let truncated_flag = AtomicBool::new(false);
     let mut matches = Vec::new();
 
+    let cancelled = cancel::flag();
     let plan = GrepPlan {
+        cancelled: cancelled.as_deref(),
         matcher: &matcher,
         max_file_bytes: req.max_file_bytes,
         max_matches: req.max_matches,
@@ -583,14 +607,14 @@ pub fn grep_lines(req: &GrepRequest) -> GrepResponse {
     };
 
     if meta.is_file() {
-        let disp = to_display_path(&abs_root, cwd.as_deref());
+        let disp = to_display_path(&abs_root, cwd);
         let mut searcher = make_searcher();
         search_single_file(&plan, &mut searcher, &abs_root, &disp, &mut matches);
     } else if meta.is_dir() {
         let shared: Mutex<Vec<GrepMatch>> = Mutex::new(Vec::new());
         let mut collector = GrepCollector {
             abs_root: &abs_root,
-            cwd: cwd.as_deref(),
+            cwd,
             include: include_matcher.as_ref(),
             plan: &plan,
             shared: &shared,

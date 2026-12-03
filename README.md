@@ -9,7 +9,7 @@ Designed to be mounted **inside your PTC preset** (alongside `@deepseek-ai/dsh-t
 In DeepSeek Harness's PTC (`run_code`) mode, models frequently fall back to stuffing `tools.bash(...)` with multi-command pipelines, `sed`/`awk`, `python -c`, or `cat << 'EOF'` heredocs — and then break on nested TypeScript + shell quoting and escaping bugs. That happens because of **tool-interface friction**, not because models prefer bash: when file discovery, symbol navigation, multi-file editing, and parallel checks lack clean programmatic return values, shelling out becomes the path of least resistance.
 
 - **Eliminate `bash` + heredoc fallback & escaping bugs**: Gives the agent structured TypeScript primitives (`glob`, `grep`, `outline`, `read`, `patch`, `check`) so it filters, transforms, edits, and verifies directly in `run_code` instead of nesting shell scripts inside `tools.bash(...)`.
-- **Spend fewer context tokens on exploration**: Inspect file structure first with 55-language tree-sitter outlines, read only the exact symbol or line ranges you need, and get bounded compiler/test diagnostics instead of raw log dumps.
+- **Spend fewer context tokens on exploration**: Inspect an outline first, read only the exact symbol or line ranges you need, and get bounded compiler/test diagnostics instead of raw log dumps.
 - **Prevent drifted edits**: Every line returned by `read`, `grep`, and `outline` carries a short content hash (`line#hash`). `patch` verifies every hash and symbol across all target files atomically before writing a single byte.
 - **Run checks in parallel**: `check` is concurrency-safe, so multiple build, test, lint, and typecheck commands run side by side under `Promise.all` and return compact pass/fail summaries with deduplicated `file:line` locations.
 - **Smart output budgeting & prompt tuning**: Keeps small fields and multiple `inspect(...)` entries 100% intact via water-filling, trims only oversized fields on clean line boundaries with exact `read({ path, start, end })` spill coordinates, preserves images, and injects mode/model-specific workflow guidance (0 tokens for non-matching models).
@@ -119,22 +119,21 @@ inspect({
 | `read` | Reads UTF-8 files (whole file, line range, or symmetric context window) with `line#hash` anchors ready for patching. |
 | `glob` | Fast `.gitignore`-aware file discovery sorted by modification time (`ignored: true` to include hidden/ignored files; `followLinks: true` to traverse symlinks). |
 | `grep` | Single-pass regex or literal content search with `line#hash` anchors, case-insensitive matching, path-relative include globs, and optional `ignored` / `followLinks` flags. |
-| `outline` | Structural code and document outlines across 55 languages/formats with symbol spans and enclosing-declaration lookup (`atLine`). |
+| `outline` | Structural code and document outlines across 59 languages and formats with symbol spans and enclosing-declaration lookup (`atLine`). |
 | `patch` | Atomic single- or multi-file edits by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, or scoped find/replace. |
-| `check` | Concurrency-safe build, test, lint, and typecheck runner with built-in diagnostic parsers for 14 toolchains plus a generic fallback. |
+| `check` | Concurrency-safe build, test, lint, and typecheck runner with tool-specific location parsers and a generic fallback. |
 
 > DSH's built-in `write` tool stays enabled for creating new files; `dsh-ptc-kit` only replaces file reading, searching, and patching.
 
-Supported `check` diagnostic parsers: `cargo`, `tsc`, `python`, `go`, `node`, `lean`, `cc`, `typst`, `latex`, `dotnet`, `jvm`, `cmake`, `terraform`, `ocaml`, and `generic` (plus custom regex via `pattern`).
+Supported `check` diagnostic parsers: `cargo`, `tsc`, `python`, `go`, `node`, `lean`, `cc`, `typst`, `latex`, `dotnet`, `jvm`, `cmake`, `terraform`, `ocaml`, `coq`, `isabelle`, `tla`, `smtlib2`, and `generic` (plus custom regex via `pattern`).
 
 ## Quick Start
 
 ### Prerequisites
 
 - **DeepSeek Harness (DSH)** `>= 0.2.3-alpha.3`
-- **Node.js** and **pnpm**
-- **Rust toolchain** (`cargo`, edition 2024)
-- **Helix tree-sitter grammars** (needed for `outline` and symbol-scoped `patch`; installed automatically by the setup script below)
+- **Node.js 22+** and **pnpm**
+- **Rust toolchain** (edition 2024), a **C/C++ compiler**, and **Git**
 
 ### 1. Clone and build
 
@@ -142,11 +141,11 @@ Supported `check` diagnostic parsers: `cargo`, `tsc`, `python`, `go`, `node`, `l
 git clone https://github.com/juliandzzz/dsh-ptc-kit.git
 cd dsh-ptc-kit
 pnpm install
-./scripts/setup-grammars.sh   # locates or installs Helix tree-sitter grammars
-pnpm run build                # compiles the Rust binary and TypeScript plugin
+node scripts/setup-grammars.mjs   # fetch pinned parser sources once
+pnpm run build                   # compile the native addon and the TypeScript plugin
 ```
 
-The plugin automatically uses the compiled binary inside the repository — no global installation is required.
+The plugin loads the native addon from its build directory. It does not need Helix, a grammar directory, or a `ptc-kit` command on `PATH`.
 
 ### 2. Mount inside your PTC preset
 
@@ -175,7 +174,7 @@ Inside your PTC preset (`@deepseek-ai/dsh-agent-preset`) in `~/.dsh/profiles/<pr
         name: '@deepseek-ai/dsh-tool-registry-ptc'
 ```
 
-Restart DSH (or start a new session with that preset) after editing your profile.
+Restart the DSH host after updating the plugin: Node loads the native addon once per process. If you have an older `binaryPath` configuration, remove it; the plugin no longer launches a CLI.
 
 ## Configuration
 
@@ -189,7 +188,6 @@ All options are optional and work out of the box with sensible defaults:
 | `outline` | `boolean` | `true` | Enable the `outline` tool. |
 | `patch` | `boolean` | `true` | Enable the `patch` tool. |
 | `check` | `boolean` | `true` | Enable the `check` tool. |
-| `binaryPath` | `string` | auto-detected | Custom path to the `ptc-kit` binary (defaults to the repo build, then `~/.local/bin/ptc-kit`, then `PATH`). |
 | `defaultMaxGlobResults` | `number` | `2000` | Default maximum paths returned by `glob` (`0` = unlimited). |
 | `defaultMaxGrepMatches` | `number` | `500` | Default maximum matches returned by `grep` (`0` = unlimited). |
 | `promptGuide` | `string \| { ptc?: string; standard?: string }` | *(none)* | Workflow guide markdown injected after tool schemas (no prompt prose is hardcoded in plugin source). |
@@ -382,28 +380,22 @@ Enabled by default (`outputBudget: true`), `dsh-ptc-kit` applies structure-aware
 
 ## Supported Languages & Grammars
 
-`outline` and symbol-scoped `patch` recognize **55 languages and formats** by extension and filename (`Makefile`, `justfile`, `Dockerfile*`, `CMakeLists.txt`, `.bashrc`, etc.):
+`outline` and symbol-scoped `patch` recognize **59 languages and formats** by extension or filename:
 
 - **Systems & GPU**: Rust, C, C++, Go, Zig, Swift, C#, Java, Kotlin, Scala, WGSL, GLSL
 - **Web & Scripting**: TypeScript, TSX, JavaScript, Python, Ruby, PHP, Lua, Dart, Bash/Shell, HTML, XML, CSS, SCSS, Vue, Svelte, Astro
-- **Functional & Scientific**: Haskell, OCaml/MLI, Elixir, Julia, R, Lean 4 *(built-in scanner)*
+- **Functional & Scientific**: Haskell, OCaml/MLI, Elixir, Julia, R
+- **Formal Methods**: Lean 4 (`.lean`), Coq/Rocq (`.v`), Isabelle (`.thy`), TLA+ (`.tla`), SMT-LIB 2 (`.smt2`)
 - **Build, Schema, Config & Docs**: Make, Just, CMake, Dockerfile, SQL, Protobuf, GraphQL, HCL/Terraform, Nix, YAML, TOML, JSON, JSON5, INI, KDL, RON, Markdown *(built-in scanner)*, Typst, LaTeX, BibTeX
 
-Markdown and Lean 4 work with zero external dependencies. All other languages load Helix's compiled tree-sitter grammars dynamically in this order:
-
-1. `$PTC_KIT_GRAMMARS` (or `$PTC_KIT_GRAMMARS/grammars`)
-2. `$HELIX_RUNTIME/grammars`
-3. Standard Homebrew / `/usr/local` / `/usr/share` / `/usr/lib` Helix install paths
-4. `~/.config/helix/runtime/grammars` and `~/.local/share/helix/runtime/grammars`
-
-If a file's language is unsupported or its grammar is missing, `outline` falls back cleanly instead of failing.
+Markdown, Lean 4, Coq/Rocq, and Isabelle use built-in scanners. Other languages use statically linked tree-sitter grammars. Syntax-delta warnings come from tree-sitter; scanners provide navigation and symbol spans, not syntax validation. These tools do not type-check or verify proofs.
 
 ## Development
 
 ```bash
-pnpm run build       # compile Rust binary (release) + TypeScript bundle
+pnpm run build       # compile native addon, standalone CLI, and TypeScript
 pnpm run test:rust   # run Rust engine tests
-pnpm run test        # run plugin & prompt tests
+pnpm run test        # run plugin, native transport, and prompt tests after building
 pnpm run check       # lint, typecheck, and format check
 ```
 
@@ -412,3 +404,5 @@ For architecture, module ownership, and coding-agent orientation, see [AGENTS.md
 ## License
 
 MIT
+
+Statically linked grammars keep their upstream licenses; see [third-party notices](crates/ptc-kit-grammars/THIRD_PARTY_NOTICES.md).

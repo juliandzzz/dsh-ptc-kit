@@ -1,7 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { expandTilde, runKitJson, sessionCwd } from "./kit.js";
+import { assertHostSearch, expandTilde, runKit, sessionCwd } from "./kit.js";
 
 interface KitGrepMatch {
   path: string;
@@ -33,7 +33,7 @@ function formatGrepMatches(matches: readonly KitGrepMatch[]): string {
   return matches.map((m) => `${m.path}:${m.ref}: ${m.line.trim()}`).join("\n");
 }
 
-export function applyGrepTool(ctx: Context, binary: string, defaultMaxMatches: number): void {
+export function applyGrepTool(ctx: Context, defaultMaxMatches: number): void {
   ctx.tools.register(
     defineTool({
       name: "grep",
@@ -131,9 +131,9 @@ export function applyGrepTool(ctx: Context, binary: string, defaultMaxMatches: n
           followLinks: args.followLinks ?? false,
           maxMatches,
         };
-        const resp = await runKitJson<KitGrepResponse>(binary, ["grep", "--json-stdin"], {
+        assertHostSearch(ctx, cwd, req.path);
+        const resp = await runKit<KitGrepResponse>("grep", req, {
           cwd,
-          stdin: JSON.stringify(req),
           signal: exec.signal,
           caller: "grep",
         });

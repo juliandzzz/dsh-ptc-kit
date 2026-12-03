@@ -463,6 +463,36 @@ fn tool_inference_matches_the_command_rules() {
             "src/x.rs:3:4: error",
             vec![loc("src/x.rs", 3, Some(4))],
         ),
+        (
+            "coqc theories/Foo.v",
+            "File \"theories/Foo.v\", line 7, characters 2-9:",
+            vec![loc("theories/Foo.v", 7, Some(3))],
+        ),
+        (
+            "rocq compile theories/Foo.v",
+            "File \"theories/Foo.v\", line 7, characters 2-9:",
+            vec![loc("theories/Foo.v", 7, Some(3))],
+        ),
+        (
+            "isabelle build -b Foo",
+            "*** Error (line 5 of \"Foo.thy\")",
+            vec![loc("Foo.thy", 5, None)],
+        ),
+        (
+            "java -cp tla2tools.jar tlc2.TLC -config Foo.cfg Foo.tla",
+            "Parsing file /tmp/Foo.tla\nline 4, col 9 to line 4, col 9 of module Foo",
+            vec![loc("/tmp/Foo.tla", 4, Some(9))],
+        ),
+        (
+            "z3 bad.smt2",
+            "(error \"line 3 column 11: unknown constant y\")",
+            Vec::new(),
+        ),
+        (
+            "cvc5 bad.smt2",
+            "(error \"Parse Error: bad.smt2:7.29: Symbol 'x' not declared\")",
+            vec![loc("bad.smt2", 7, Some(29))],
+        ),
     ];
     for (command, text, expected) in cases {
         assert_eq!(
@@ -632,4 +662,167 @@ fn diagnostics_normalize_crlf_line_endings() {
     let diagnostics = diagnostics_of(&lines.join("\r\n"), 2400, false);
     assert_eq!(diagnostics, lines[3..23].join("\n"));
     assert!(!diagnostics.contains('\r'));
+}
+#[test]
+fn coq_parses_file_headers_and_rejects_pathless_input() {
+    // Header from `coqpp/coqpp_parser.ml`; recorded sample from
+    // JasonGross/coq-tools `examples/run-example-012.sh`.
+    let text = "\
+File \"theories/Foo.v\", line 7, characters 2-9:
+Error: The reference x was not found.
+Toplevel input, characters 0-5:
+Error: Only the first error is shown.";
+    assert_eq!(parse(text, "coq"), vec![loc("theories/Foo.v", 7, Some(3))]);
+    assert_eq!(
+        parse("File \"Foo.v\", line 12, characters 0-0:\nError: x", "coq"),
+        vec![loc("Foo.v", 12, Some(1))]
+    );
+    assert!(parse("Toplevel input, characters 0-5:\nError: x", "coq").is_empty());
+    assert!(parse("File \"plugin.ml\", line 3, characters 0-1:", "coq").is_empty());
+}
+
+#[test]
+fn isabelle_parses_line_of_file_locations() {
+    // Recorded in the Isabelle/HOL support wiki: `*** Inner syntax error
+    // (line 5 of "Scratch.thy") at ...`.
+    let text = "*** Inner syntax error (line 5 of \"Scratch.thy\") at \"if x = 0\"\n\
+*** Failed to parse proposition";
+    assert_eq!(parse(text, "isabelle"), vec![loc("Scratch.thy", 5, None)]);
+    assert_eq!(
+        parse(
+            "*** Error (line 12 of \"~~/src/HOL/Fun.thy\"): bad",
+            "isabelle"
+        ),
+        vec![loc("~~/src/HOL/Fun.thy", 12, None)]
+    );
+    assert!(parse("*** Error (line 5 of \"<stdin>\")", "isabelle").is_empty());
+}
+
+#[test]
+fn tla_resolves_module_locations_through_parsed_file_records() {
+    // SANY `Parsing file` + `Location.toString`; TLC `CallStack` output.
+    let text = "\
+Parsing file /tmp/spec/Foo.tla
+line 4, col 9 to line 4, col 9 of module Foo
+0. Line 7, column 3 to line 9, column 15 in Foo";
+    assert_eq!(
+        parse(text, "tla"),
+        vec![
+            loc("/tmp/spec/Foo.tla", 4, Some(9)),
+            loc("/tmp/spec/Foo.tla", 7, Some(3)),
+        ]
+    );
+
+    assert!(parse("line 4, col 9 to line 4, col 9 of module ParseError", "tla").is_empty());
+    assert!(
+        parse(
+            "Parsing file /tmp/spec/Other.tla\nline 4, col 9 to line 4, col 9 of module Foo",
+            "tla"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        parse(
+            "Parsing module Bar in file /tmp/spec/Bar.tla\n\
+line 2, col 1 to line 2, col 4 of module Bar",
+            "tla"
+        ),
+        vec![loc("/tmp/spec/Bar.tla", 2, Some(1))]
+    );
+}
+
+#[test]
+fn smtlib2_parses_cvc5_paths_and_rejects_pathless_solver_errors() {
+    // cvc5 `test/regress/cli/regress1/errorcrash.smt2`; z3 5.4.1 local output.
+    assert_eq!(
+        parse(
+            "(error \"Parse Error: errorcrash.smt2:7.29: Symbol 'Array' not declared as a type\")",
+            "smtlib2"
+        ),
+        vec![loc("errorcrash.smt2", 7, Some(29))]
+    );
+    assert_eq!(
+        parse(
+            "(error \"Parse Error: /tmp/smt/bad.smt2:4.31: no such symbol\")",
+            "smtlib2"
+        ),
+        vec![loc("/tmp/smt/bad.smt2", 4, Some(31))]
+    );
+    assert!(
+        parse(
+            "(error \"line 3 column 11: unknown constant y\")\nsat",
+            "smtlib2"
+        )
+        .is_empty()
+    );
+    assert!(
+        parse(
+            "(error \"Parse Error: <stdin>:1.10: unknown constant y\")",
+            "smtlib2"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn pathless_formal_diagnostics_keep_bounded_raw_output() {
+    let z3 = "(error \"line 3 column 11: unknown constant y\")\nsat";
+    assert!(diagnostics_of(z3, 2400, false).contains("line 3 column 11"));
+    let tla = "line 4, col 9 to line 4, col 9 of module ParseError\n*** Errors: 4";
+    assert!(diagnostics_of(tla, 2400, false).contains("of module ParseError"));
+    let coq = "Toplevel input, characters 0-5:\nError: x";
+    assert!(diagnostics_of(coq, 2400, false).contains("Toplevel input"));
+}
+
+#[test]
+fn explicit_formal_tools_override_commands() {
+    assert_eq!(
+        analyze(&request(
+            "File \"theories/Foo.v\", line 7, characters 2-9:",
+            Some("coq"),
+            "cargo test"
+        ))
+        .locations,
+        vec![loc("theories/Foo.v", 7, Some(3))]
+    );
+    assert_eq!(
+        analyze(&request(
+            "*** Error (line 5 of \"Scratch.thy\")",
+            Some("isabelle"),
+            ""
+        ))
+        .locations,
+        vec![loc("Scratch.thy", 5, None)]
+    );
+    assert_eq!(
+        analyze(&request(
+            "Parsing file /tmp/Foo.tla\nline 4, col 9 to line 4, col 9 of module Foo",
+            Some("tla"),
+            ""
+        ))
+        .locations,
+        vec![loc("/tmp/Foo.tla", 4, Some(9))]
+    );
+    assert_eq!(
+        analyze(&request(
+            "(error \"Parse Error: bad.smt2:7.29: x\")",
+            Some("smtlib2"),
+            ""
+        ))
+        .locations,
+        vec![loc("bad.smt2", 7, Some(29))]
+    );
+}
+
+#[test]
+fn generic_parser_does_not_absorb_formal_locations() {
+    assert!(parse("line 4, col 9 to line 4, col 9 of module Foo", "generic").is_empty());
+    assert!(parse("(error \"Parse Error: bad.smt2:7.29: x\")", "generic").is_empty());
+    assert!(
+        parse(
+            "*** Inner syntax error (line 5 of \"Scratch.thy\")",
+            "generic"
+        )
+        .is_empty()
+    );
 }
