@@ -3,7 +3,7 @@ import { FsError } from "@deepseek-ai/dsh-fs";
 import type { FsInfo, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { runKitJson, sessionCwd } from "./kit.js";
+import { runKit, sessionCwd } from "./kit.js";
 import { PatchSandboxController } from "./sandbox.js";
 import type { FsEscalationArgs } from "./sandbox.js";
 
@@ -267,7 +267,7 @@ function normalizeFileSpecs(args: PatchArgs): FileEditsSpec[] {
   return args.files;
 }
 
-export function applyPatchTool(ctx: Context, binary: string): void {
+export function applyPatchTool(ctx: Context): void {
   const sandbox = new PatchSandboxController(ctx);
   ctx.tools.register(
     defineTool({
@@ -410,9 +410,8 @@ export function applyPatchTool(ctx: Context, binary: string): void {
           })),
         };
 
-        const staged = await runKitJson<KitStageResponse>(binary, ["stage-patch"], {
+        const staged = await runKit<KitStageResponse>("stagePatch", stageReq, {
           cwd,
-          stdin: JSON.stringify(stageReq),
           signal: exec.signal,
           caller: "patch",
         });

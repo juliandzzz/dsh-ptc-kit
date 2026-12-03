@@ -8,7 +8,6 @@ import type {} from "@deepseek-ai/dsh-working-directory";
 import { applyCheckTool } from "./check.js";
 import { applyGlobTool } from "./glob.js";
 import { applyGrepTool } from "./grep.js";
-import { resolveKitBinary } from "./kit.js";
 import { applyOutlineTool } from "./outline.js";
 import { applyPatchTool } from "./patch.js";
 import { applyReadTool } from "./read.js";
@@ -27,14 +26,12 @@ export interface Config {
   glob?: boolean;
   /** Register single-pass hashed `grep` tool. Defaults to true. */
   grep?: boolean;
-  /** Register 55-language `outline` tool. Defaults to true. */
+  /** Register structural `outline` tool. Defaults to true. */
   outline?: boolean;
   /** Register atomic symbol/hash `patch` tool. Defaults to true. */
   patch?: boolean;
   /** Register concurrent bounded `check` tool. Defaults to true. */
   check?: boolean;
-  /** Explicit path to the `ptc-kit` Rust binary; auto-detected when omitted. */
-  binaryPath?: string;
   /** Default max paths returned by `glob` (0 = unlimited). Defaults to 2000. */
   defaultMaxGlobResults?: number;
   /** Default max matches returned by `grep` (0 = unlimited). Defaults to 500. */
@@ -56,7 +53,6 @@ export const Config: z<Config> = z.object({
   outline: z.boolean().default(true),
   patch: z.boolean().default(true),
   check: z.boolean().default(true),
-  binaryPath: z.string(),
   defaultMaxGlobResults: z.number().default(2000),
   defaultMaxGrepMatches: z.number().default(500),
   promptGuide: z.union([z.string(), z.object({ ptc: z.string(), standard: z.string() })]),
@@ -87,15 +83,14 @@ export const Config: z<Config> = z.object({
 });
 
 export function apply(ctx: Context, config: Config): void {
-  const binary = resolveKitBinary(config.binaryPath);
   const maxGlob = config.defaultMaxGlobResults ?? 2000;
   const maxGrep = config.defaultMaxGrepMatches ?? 500;
-  if (config.read !== false) applyReadTool(ctx, binary);
-  if (config.glob !== false) applyGlobTool(ctx, binary, maxGlob);
-  if (config.grep !== false) applyGrepTool(ctx, binary, maxGrep);
-  if (config.outline !== false) applyOutlineTool(ctx, binary);
-  if (config.patch !== false) applyPatchTool(ctx, binary);
-  if (config.check !== false) applyCheckTool(ctx, binary);
+  if (config.read !== false) applyReadTool(ctx);
+  if (config.glob !== false) applyGlobTool(ctx, maxGlob);
+  if (config.grep !== false) applyGrepTool(ctx, maxGrep);
+  if (config.outline !== false) applyOutlineTool(ctx);
+  if (config.patch !== false) applyPatchTool(ctx);
+  if (config.check !== false) applyCheckTool(ctx);
   if (typeof ctx.on === "function") {
     applyOutputBudget(ctx, resolveOutputBudgetConfig(config.outputBudget));
   }
@@ -106,7 +101,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 }
 
-export { resolveKitBinary, lineHash, splitLines } from "./kit.js";
+export { lineHash, splitLines } from "./kit.js";
 export {
   applyPromptGuidance,
   detectAssemblyMeta,

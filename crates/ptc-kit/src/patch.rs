@@ -142,6 +142,14 @@ pub fn stage_patch(req: &StageRequest) -> StageResponse {
     let mut files = Vec::with_capacity(req.files.len());
     let mut failures = Vec::new();
     for spec in &req.files {
+        if crate::cancel::cancelled() {
+            return StageResponse {
+                ok: false,
+                skipped: false,
+                files: Vec::new(),
+                error: Some("patch staging aborted".to_string()),
+            };
+        }
         match stage_file(spec) {
             Ok(file) => files.push(file),
             Err(error) => failures.push(error),
@@ -277,8 +285,8 @@ fn compute_syntax_warning(
     let after_text = apply_ops_to_lines(original, active).join("\n");
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&grammar).ok()?;
-    let before_tree = parser.parse(&before_text, None)?;
-    let after_tree = parser.parse(&after_text, None)?;
+    let before_tree = crate::cancel::parse(&mut parser, &before_text)?;
+    let after_tree = crate::cancel::parse(&mut parser, &after_text)?;
     let before = count_error_nodes(before_tree.root_node());
     let after = count_error_nodes(after_tree.root_node());
     if after <= before {

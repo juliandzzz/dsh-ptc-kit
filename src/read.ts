@@ -2,7 +2,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { FsError } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { lineHash, runKitJson, sessionCwd, splitLines } from "./kit.js";
+import { hostPath, lineHash, runKit, sessionCwd, splitLines } from "./kit.js";
 
 interface KitReadLine {
   number: number;
@@ -73,7 +73,7 @@ function formatHashedLines(lines: readonly KitReadLine[]): string {
   return lines.map((l) => `${l.ref}| ${l.text}`).join("\n");
 }
 
-export function applyReadTool(ctx: Context, binary: string): void {
+export function applyReadTool(ctx: Context): void {
   ctx.tools.register(
     defineTool({
       name: "read",
@@ -178,17 +178,13 @@ export function applyReadTool(ctx: Context, binary: string): void {
           );
         }
 
-        const processPath = ctx.fs.processPath(target);
+        const processPath = hostPath(ctx, ctx.fs.processPath(target));
         let lines: KitReadLine[] | undefined;
         let totalLines = 0;
 
-        if (processPath.length > 0) {
-          const kitArgs = ["read", "--display", args.path];
-          if (range.start !== undefined) {
-            kitArgs.push("--start", String(range.start), "--end", String(range.end ?? range.start));
-          }
-          kitArgs.push("--", processPath);
-          const resp = await runKitJson<KitReadResponse>(binary, kitArgs, {
+        if (processPath !== undefined) {
+          const req = { path: processPath, display: args.path, ...range };
+          const resp = await runKit<KitReadResponse>("read", req, {
             cwd,
             signal: exec.signal,
             caller: "read",

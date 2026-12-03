@@ -2,7 +2,7 @@
 name = "ptc-kit"
 version = "0.1.0"
 edition = "2024"
-description = "Stateless Rust engine for LLM Programmatic Tool Calling (PTC): 55-language outlines, diagnostic parsing, and hash-verified patch staging"
+description = "Stateless Rust engine for LLM Programmatic Tool Calling (PTC): structural outlines, diagnostic parsing, and hash-verified patch staging"
 
 [dependencies]
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
@@ -10,13 +10,8 @@ globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
-libloading = "0.8"
+ptc-kit-grammars = { path = "../ptc-kit-grammars" }
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tree-sitter = "0.26"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = true

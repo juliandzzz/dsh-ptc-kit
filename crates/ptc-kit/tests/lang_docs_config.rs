@@ -354,11 +354,21 @@ fn toml_real_cargo_manifest_outline_and_symbol() {
     assert_eq!(dependencies.end, tree_sitter.end);
     assert!(dependencies.start < dependencies.end);
 
-    let release = item(&file, "profile.release");
-    assert_eq!(release.signature, "[profile.release]");
-    assert_eq!(item(&file, "profile.release.codegen-units").signature, "codegen-units = 1");
+    assert_eq!(tree_sitter.signature, r#"tree-sitter = "0.26""#);
+}
 
-    assert_eq!(item(&file, "dependencies.tree-sitter").signature, "tree-sitter = \"0.26\"");
+#[test]
+fn toml_workspace_release_profile_outline() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let file = ptc_kit::outline_file(&manifest, &OutlineOptions::default())
+        .expect("outline workspace Cargo.toml");
+
+    assert_eq!(item(&file, "profile.release").signature, "[profile.release]");
+    assert_eq!(item(&file, "profile.release.lto").signature, r#"lto = "thin""#);
+    assert_eq!(
+        item(&file, "profile.release.codegen-units").signature,
+        "codegen-units = 16",
+    );
 }
 
 const JSON_PACKAGE: &[&str] = &[

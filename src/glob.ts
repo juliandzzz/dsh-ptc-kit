@@ -1,7 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { expandTilde, runKitJson, sessionCwd } from "./kit.js";
+import { assertHostSearch, expandTilde, runKit, sessionCwd } from "./kit.js";
 
 interface KitGlobResponse {
   ok: boolean;
@@ -21,7 +21,7 @@ interface GlobArgs {
   maxResults?: number;
 }
 
-export function applyGlobTool(ctx: Context, binary: string, defaultMaxResults: number): void {
+export function applyGlobTool(ctx: Context, defaultMaxResults: number): void {
   ctx.tools.register(
     defineTool({
       name: "glob",
@@ -93,9 +93,9 @@ export function applyGlobTool(ctx: Context, binary: string, defaultMaxResults: n
           followLinks: args.followLinks ?? false,
           maxResults,
         };
-        const resp = await runKitJson<KitGlobResponse>(binary, ["glob", "--json-stdin"], {
+        assertHostSearch(ctx, cwd, req.path);
+        const resp = await runKit<KitGlobResponse>("glob", req, {
           cwd,
-          stdin: JSON.stringify(req),
           signal: exec.signal,
           caller: "glob",
         });

@@ -1,7 +1,7 @@
 {
   "name": "dsh-ptc-kit",
   "version": "0.1.0",
-  "description": "Fast Rust-backed coding toolset for DeepSeek Harness (DSH): hashed read/grep, .gitignore-aware glob, 55-language outline, atomic symbol/hash patch, concurrent bounded check, structure-aware output budgeting, and mode/model prompt guidance.",
+  "description": "Fast Rust-backed coding toolset for DeepSeek Harness (DSH): hashed read/grep, .gitignore-aware glob, structural outline, atomic symbol/hash patch, concurrent bounded check, structure-aware output budgeting, and mode/model prompt guidance.",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -20,16 +20,17 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:ts": "tsrs -p tsconfig.json",
-    "build:rust": "cargo build --release --manifest-path crates/ptc-kit/Cargo.toml",
+    "build:rust": "node scripts/build.mjs --rust",
     "typecheck": "tsrs -p tsconfig.test.json --noEmit",
     "test": "vitest run",
-    "test:rust": "cargo test --manifest-path crates/ptc-kit/Cargo.toml",
+    "test:rust": "cargo test --locked -p ptc-kit",
     "lint": "oxlint src test",
     "fmt": "oxfmt src test",
     "fmt:check": "oxfmt --check src test",
     "check": "pnpm run lint && pnpm run typecheck && pnpm run fmt:check"
   },
   "engines": {
+    "node": ">=22",
     "dsh": "^0.2.3-alpha.3"
   },
   "peerDependencies": {

@@ -5,7 +5,7 @@ import type { TerminalCallView } from "@deepseek-ai/dsh-tools";
 import type {} from "@deepseek-ai/dsh-shell";
 import type {} from "@deepseek-ai/dsh-shell-env";
 import type {} from "@deepseek-ai/dsh-sandbox-policy";
-import { expandTilde, runKitJson, sessionCwd } from "./kit.js";
+import { expandTilde, runKit, sessionCwd } from "./kit.js";
 
 interface DiagLocation {
   path: string;
@@ -43,6 +43,10 @@ const SUPPORTED_DIAG_TOOLS = [
   "cmake",
   "terraform",
   "ocaml",
+  "coq",
+  "isabelle",
+  "tla",
+  "smtlib2",
   "generic",
 ] as const;
 
@@ -68,7 +72,7 @@ function sliceCustomPattern(
   return { diagnostics: raw, truncated: false };
 }
 
-export function applyCheckTool(ctx: Context, binary: string): void {
+export function applyCheckTool(ctx: Context): void {
   ctx.tools.register(
     defineTool({
       name: "check",
@@ -212,15 +216,15 @@ export function applyCheckTool(ctx: Context, binary: string): void {
         let truncated = Boolean(res.stdout.truncated || res.stderr.truncated);
 
         if (merged.length > 0) {
-          const diagResp = await runKitJson<KitDiagResponse>(binary, ["diag", "--json-stdin"], {
+          const req = {
+            text: merged,
+            command: args.command,
+            ...(args.tool !== undefined ? { tool: args.tool } : {}),
+            max_chars: maxChars,
+            skip_diagnostics: customRe !== undefined,
+          };
+          const diagResp = await runKit<KitDiagResponse>("diag", req, {
             cwd: workdir,
-            stdin: JSON.stringify({
-              text: merged,
-              command: args.command,
-              ...(args.tool !== undefined ? { tool: args.tool } : {}),
-              maxChars,
-              skipDiagnostics: customRe !== undefined,
-            }),
             signal: exec.signal,
             caller: "check",
           });
