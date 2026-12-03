@@ -12,7 +12,7 @@
 
 | Area | Entrypoint |
 | --- | --- |
-| Cordis tool registration and tool policies | `src/index.ts`, `src/{read,glob,grep,outline,patch,check}.ts` |
+| Cordis tool registration and tool policies | `src/index.ts`, `src/{read,glob,grep,outline,patch,patch-diff,file-ops,check}.ts` |
 | Native bridge and cooperative cancellation | `src/kit.ts`, `crates/ptc-kit-napi/src/lib.rs`, `crates/ptc-kit/src/cancel.rs` |
 | Static grammars and extraction | `crates/ptc-kit-grammars/grammars.json`, `crates/ptc-kit/src/lang/mod.rs` |
 | CLI for independent use and benchmarks | `crates/ptc-kit/src/main.rs` |
@@ -21,6 +21,6 @@
 ## Contracts
 
 - `src/kit.ts` and `crates/ptc-kit/src/hash.rs` use the same UTF-16 FNV-1a line hash. Single-file tools use `ctx.fs` for virtual paths; native search requires host-visible paths and an explicit working directory. Never change the process cwd.
-- `patch` reads and writes through `ctx.fs`; Rust preflight only sees the supplied source. Keep optimistic version checks, sandbox approvals, and `fs/observed` in TypeScript. `check` executes through `ctx.shell`, not the native addon.
+- `patch` handles atomic multi-file edits and `src/file-ops.ts` handles single-file `create_file`/`move_file`/`delete_file` through `ctx.fs`, emitting bounded hunk diffs via `presentationMeta`; Rust preflight only sees staged `patch` sources. Keep optimistic version checks, symlink guards, sandbox approvals, and `fs/observed` in TypeScript. `check` executes through `ctx.shell`, not the native addon.
 - The addon computes off the Node event loop. Changes to filesystem loops and tree-sitter parsing must preserve cooperative aborts; running OS I/O is not forcibly interrupted.
-- `src/output-budget.ts` budgets only outer `run_code` results and trims persisted read-only logs separately from live sub-call results. Prompt guidance is config-driven; examples live in `README.md`.
+- `src/output-budget.ts` budgets outer `run_code` results and applies tiered trimming to persisted `tool/ptc-dispatch` logs separately from live sub-call results. Prompt guidance is config-driven; examples live in `README.md`.

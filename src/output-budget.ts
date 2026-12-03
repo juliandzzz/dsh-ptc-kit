@@ -11,14 +11,17 @@ export interface OutputBudgetConfig {
   enabled?: boolean;
   /** Maximum UTF-8 bytes for outer `run_code` text output. Defaults to 24576 (24 KiB). */
   maxBytes?: number;
-  /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for read-only sub-calls (`read`, `grep`, `glob`, `outline`). Set 0 to disable. Defaults to 1024 (1 KiB). */
+  /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for general non-error sub-calls (`bash`, `check`, `job_output`, `mcp__hub__call`, etc.). Set 0 to disable dispatch-log trimming. Defaults to 1024 (1 KiB). */
   dispatchLogMaxBytes?: number;
+  /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for high-frequency navigation and context-loading sub-calls (`read`, `grep`, `glob`, `outline`, `skill`, `list_agents`, `memory`, `history`), summarized to a single header line plus omitted counts. Set 0 to use `dispatchLogMaxBytes` without single-line summarization. Defaults to 256. */
+  dispatchLogSummaryMaxBytes?: number;
 }
 
 export interface ResolvedOutputBudget {
   enabled: boolean;
   maxBytes: number;
   dispatchLogMaxBytes: number;
+  dispatchLogSummaryMaxBytes: number;
 }
 
 interface PtcDispatchLogLike {
@@ -57,9 +60,30 @@ interface StructuredSplit {
 const KiB = 1024;
 export const DEFAULT_PTC_MAX_BYTES = 24 * KiB;
 export const DEFAULT_DISPATCH_LOG_MAX_BYTES = KiB;
+export const DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES = 256;
 const MIN_ENTRY_WATERFILL_BYTES = 160;
 const MAX_STRUCTURE_DEPTH = 2;
-const READ_ONLY_DISPATCH_LOG_TOOLS = new Set(["read", "grep", "glob", "outline"]);
+const SUMMARY_DISPATCH_LOG_TOOLS = new Set([
+  "read",
+  "grep",
+  "glob",
+  "outline",
+  "skill",
+  "list_agents",
+  "memory",
+  "history",
+]);
+const PRESERVED_DISPATCH_LOG_TOOLS = new Set([
+  "todo_write",
+  "ask_user_question",
+  "patch",
+  "create_file",
+  "move_file",
+  "delete_file",
+  "apply_patch",
+  "write",
+  "edit",
+]);
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const FALLBACK_SPILL_PARENT = process.platform === "linux" ? "/var/tmp" : tmpdir();
 let fallbackSpillDir: string | undefined;
@@ -76,6 +100,7 @@ export function resolveOutputBudgetConfig(
       enabled: false,
       maxBytes: DEFAULT_PTC_MAX_BYTES,
       dispatchLogMaxBytes: DEFAULT_DISPATCH_LOG_MAX_BYTES,
+      dispatchLogSummaryMaxBytes: DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES,
     };
   }
   const cfg = typeof raw === "object" && raw !== null ? raw : {};
@@ -91,10 +116,19 @@ export function resolveOutputBudgetConfig(
           cfg.dispatchLogMaxBytes > 0
         ? Math.max(128, Math.floor(cfg.dispatchLogMaxBytes))
         : DEFAULT_DISPATCH_LOG_MAX_BYTES;
+  const dispatchLogSummaryMaxBytes =
+    cfg.dispatchLogSummaryMaxBytes === 0
+      ? 0
+      : cfg.dispatchLogSummaryMaxBytes !== undefined &&
+          Number.isFinite(cfg.dispatchLogSummaryMaxBytes) &&
+          cfg.dispatchLogSummaryMaxBytes > 0
+        ? Math.max(128, Math.floor(cfg.dispatchLogSummaryMaxBytes))
+        : DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES;
   return {
     enabled: cfg.enabled !== false,
     maxBytes,
     dispatchLogMaxBytes,
+    dispatchLogSummaryMaxBytes,
   };
 }
 
@@ -755,7 +789,11 @@ async function applyBudgetToDecision(
   });
 }
 
-function trimDispatchLogText(text: string, maxBytes: number): string {
+function trimDispatchLogText(
+  text: string,
+  maxBytes: number,
+  maxLines = Number.POSITIVE_INFINITY,
+): string {
   const totalBytes = utf8Bytes(text);
   if (totalBytes <= maxBytes) return text;
   const lines = text.split("\n");
@@ -766,17 +804,24 @@ function trimDispatchLogText(text: string, maxBytes: number): string {
     return utf8Bytes(compact) <= maxBytes ? compact : sliceUtf8Edge(compact, maxBytes);
   }
   const previewBudget = maxBytes - footerReserve;
+  let startIdx = 0;
+  if (maxLines === 1) {
+    while (startIdx < lines.length && (lines[startIdx] ?? "").trim().length === 0) startIdx++;
+    if (startIdx >= lines.length) startIdx = 0;
+  }
   let keptLines = 0;
   let keptBytes = 0;
-  while (keptLines < lines.length) {
-    const sz = utf8Bytes(lines[keptLines] ?? "");
+  while (keptLines < maxLines && startIdx + keptLines < lines.length) {
+    const sz = utf8Bytes(lines[startIdx + keptLines] ?? "");
     const next = keptBytes + (keptLines > 0 ? 1 : 0) + sz;
     if (next > previewBudget) break;
     keptBytes = next;
     keptLines++;
   }
   const preview =
-    keptLines > 0 ? lines.slice(0, keptLines).join("\n") : sliceUtf8Edge(text, previewBudget);
+    keptLines > 0
+      ? lines.slice(startIdx, startIdx + keptLines).join("\n")
+      : sliceUtf8Edge(lines[startIdx] ?? text, previewBudget);
   const actualKeptBytes = utf8Bytes(preview);
   const omittedBytes = Math.max(0, totalBytes - actualKeptBytes);
   const omittedLines = Math.max(0, lines.length - keptLines);
@@ -784,7 +829,11 @@ function trimDispatchLogText(text: string, maxBytes: number): string {
   return `${preview}\n${footer}`;
 }
 
-function trimDispatchLogContent(content: ContentBlock[], maxBytes: number): ContentBlock[] {
+function trimDispatchLogContent(
+  content: ContentBlock[],
+  maxBytes: number,
+  maxLines = Number.POSITIVE_INFINITY,
+): ContentBlock[] {
   const textSlots: Array<{ index: number; text: string; bytes: number }> = [];
   let totalTextBytes = 0;
   for (let i = 0; i < content.length; i++) {
@@ -804,7 +853,7 @@ function trimDispatchLogContent(content: ContentBlock[], maxBytes: number): Cont
   for (let i = 0; i < textSlots.length; i++) {
     const slot = textSlots[i];
     if (slot === undefined) continue;
-    updated.set(slot.index, trimDispatchLogText(slot.text, alloc[i] ?? maxBytes));
+    updated.set(slot.index, trimDispatchLogText(slot.text, alloc[i] ?? maxBytes, maxLines));
   }
   return content.map((block, idx) => {
     const replacement = updated.get(idx);
@@ -842,8 +891,12 @@ export function applyOutputBudget(ctx: Context, config: ResolvedOutputBudget): v
     ).on.bind(ctx);
     onDispatchLog("tools/ptc-dispatch-log", async (dispatch, next) => {
       const content = await next();
-      if (dispatch.isError || !READ_ONLY_DISPATCH_LOG_TOOLS.has(dispatch.name)) {
+      if (dispatch.isError || PRESERVED_DISPATCH_LOG_TOOLS.has(dispatch.name)) {
         return content;
+      }
+      if (SUMMARY_DISPATCH_LOG_TOOLS.has(dispatch.name) && config.dispatchLogSummaryMaxBytes > 0) {
+        const budget = Math.min(config.dispatchLogSummaryMaxBytes, config.dispatchLogMaxBytes);
+        return trimDispatchLogContent(content, budget, 1);
       }
       return trimDispatchLogContent(content, config.dispatchLogMaxBytes);
     });

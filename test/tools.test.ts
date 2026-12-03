@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsTargetKey, FsVersion } from "@deepseek-ai/dsh-fs";
 import type { FsInfo, FsObservation, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
@@ -58,14 +68,58 @@ function createHarness(hostBacked = true): Harness {
     async readText(target: FsTarget): Promise<string> {
       return readFileSync(String(target.targetKey), "utf8");
     },
+    async lstat(p: string, opts?: { cwd?: string }) {
+      const abs = isAbsolute(p) ? p : resolve(opts?.cwd ?? dir, p);
+      try {
+        const st = lstatSync(abs);
+        return {
+          type: st.isSymbolicLink()
+            ? "symlink"
+            : st.isFile()
+              ? "file"
+              : st.isDirectory()
+                ? "directory"
+                : "other",
+          size: st.size,
+        };
+      } catch {
+        return undefined;
+      }
+    },
     async writeText(target: FsTarget, content: string, _expected?: FsWriteIntent) {
       const abs = String(target.targetKey);
       let before: string | null = null;
       try {
         before = readFileSync(abs, "utf8");
       } catch {}
+      mkdirSync(dirname(abs), { recursive: true });
       writeFileSync(abs, content, "utf8");
       return { version: nextVer(abs), before, after: content };
+    },
+    async deleteFile(target: FsTarget) {
+      const abs = String(target.targetKey);
+      const before = readFileSync(abs, "utf8");
+      unlinkSync(abs);
+      versions.delete(abs);
+      return { before };
+    },
+    async moveFile(source: FsTarget, destination: FsTarget) {
+      const srcAbs = String(source.targetKey);
+      const dstAbs = String(destination.targetKey);
+      const sourceBefore = readFileSync(srcAbs, "utf8");
+      let destBefore: string | null = null;
+      try {
+        destBefore = readFileSync(dstAbs, "utf8");
+      } catch {}
+      mkdirSync(dirname(dstAbs), { recursive: true });
+      writeFileSync(dstAbs, sourceBefore, "utf8");
+      unlinkSync(srcAbs);
+      versions.delete(srcAbs);
+      return {
+        sourceBefore,
+        destination: { version: nextVer(dstAbs), before: destBefore, after: sourceBefore },
+        sourceDeleted: true as const,
+      };
     },
   };
 
@@ -185,11 +239,14 @@ describe("dsh-ptc-kit plugin", () => {
     }
   });
 
-  it("registers all 6 tools with expected concurrency safety flags", () => {
+  it("registers all 9 tools with expected concurrency safety flags", () => {
     expect([...h.tools.keys()].sort()).toEqual([
       "check",
+      "create_file",
+      "delete_file",
       "glob",
       "grep",
+      "move_file",
       "outline",
       "patch",
       "read",
@@ -201,14 +258,16 @@ describe("dsh-ptc-kit plugin", () => {
       outline: { path: "a.ts" },
       check: { command: "true" },
     };
-    for (const [name, sample] of Object.entries(sampleArgs)) {
-      expect(h.tools.get(name)?.isConcurrencySafe?.(sample)).toBe(true);
+    for (const name of ["read", "glob", "grep", "outline", "check"]) {
+      const tool = h.tools.get(name)!;
+      expect(tool.isConcurrencySafe?.(sampleArgs[name])).toBe(true);
     }
-    expect(
-      h.tools
-        .get("patch")
-        ?.isConcurrencySafe?.({ files: [{ path: "a.ts", edits: [{ find: "a", replace: "b" }] }] }),
-    ).toBe(false);
+    expect(h.tools.get("patch")!.isConcurrencySafe?.({ files: [] })).toBe(false);
+    expect(h.tools.get("create_file")!.isConcurrencySafe?.({ path: "a.ts", content: "" })).toBe(
+      false,
+    );
+    expect(h.tools.get("move_file")!.isConcurrencySafe?.({ from: "a.ts", to: "b.ts" })).toBe(false);
+    expect(h.tools.get("delete_file")!.isConcurrencySafe?.({ path: "a.ts" })).toBe(false);
   });
 
   it("read returns hashed lines, pure empty slice past EOF, and records fs/observed", async () => {
@@ -363,6 +422,142 @@ describe("dsh-ptc-kit plugin", () => {
       "export function foo() {\r\n  return 42\r\n}\r\n",
     );
     expect(readFileSync(join(h.dir, "b.ts"), "utf8")).toBe("export const n = 20\n");
+  });
+
+  it("patch emits bounded diff metadata and rejects cross-entry resolved path collisions", async () => {
+    writeFileSync(join(h.dir, "diff.ts"), "export const a = 1;\nexport const b = 2;\n");
+    const patchTool = h.tools.get("patch")!;
+    const exec = {
+      agent: {},
+      callId: "patch-diff-meta",
+      signal: new AbortController().signal,
+    } as unknown as ToolRunContext;
+    const args = {
+      files: [{ path: "diff.ts", edits: [{ find: "1", replace: "10" }] }],
+    };
+    const res = await patchTool.execute(args, exec);
+    const meta = patchTool.output.presentationMeta?.(args, res as never) as {
+      diffs: Array<{ path: string; oldText: string | null; newText: string }>;
+    };
+    expect(meta.diffs).toHaveLength(1);
+    expect(meta.diffs[0]?.oldText).toContain("export const a = 1;");
+    expect(meta.diffs[0]?.newText).toContain("export const a = 10;");
+    expect(patchTool.presentResult?.(args, { isError: false, content: [], meta })?.card).toBe(
+      "diff",
+    );
+
+    await expect(
+      h.call("patch", {
+        files: [
+          { path: "diff.ts", edits: [{ find: "10", replace: "11" }] },
+          { path: "./diff.ts", edits: [{ find: "2", replace: "3" }] },
+        ],
+      }),
+    ).rejects.toThrow(/conflicting targets/i);
+    expect(readFileSync(join(h.dir, "diff.ts"), "utf8")).toContain("export const a = 10;");
+  });
+
+  it("create_file, move_file, and delete_file cover the full UTF-8 file lifecycle safely", async () => {
+    const createTool = h.tools.get("create_file")!;
+    const moveTool = h.tools.get("move_file")!;
+    const deleteTool = h.tools.get("delete_file")!;
+    const exec = {
+      agent: {},
+      callId: "file-ops",
+      signal: new AbortController().signal,
+    } as unknown as ToolRunContext;
+
+    // 1. create_file supports string and string[], emits no whole-file diff on brand-new create.
+    const createArgs = {
+      path: "nested/created.ts",
+      content: ["export const a = 1;", "export const b = 2;"],
+    };
+    const created = (await createTool.execute(createArgs, exec)) as {
+      path: string;
+      operation: string;
+      totalLines: number;
+    };
+    expect(created.operation).toBe("create");
+    expect(created.totalLines).toBe(2);
+    expect(readFileSync(join(h.dir, "nested/created.ts"), "utf8")).toBe(
+      "export const a = 1;\nexport const b = 2;\n",
+    );
+    expect(
+      (createTool.output.presentationMeta?.(createArgs, created as never) as { diffs: unknown[] })
+        .diffs,
+    ).toEqual([]);
+
+    await h.call("create_file", { path: "empty.txt", content: [] });
+    await h.call("create_file", { path: "raw.txt", content: "no-trailing-nl" });
+    expect(readFileSync(join(h.dir, "empty.txt"), "utf8")).toBe("");
+    expect(readFileSync(join(h.dir, "raw.txt"), "utf8")).toBe("no-trailing-nl");
+
+    // Default overwrite: false refuses existing file.
+    await expect(
+      h.call("create_file", { path: "nested/created.ts", content: "clobber" }),
+    ).rejects.toThrow(/already exists/i);
+
+    // Explicit overwrite: true succeeds, emits bounded diff, and skips identical rewrite.
+    const overwriteArgs = {
+      path: "nested/created.ts",
+      content: ["export const a = 10;", "export const b = 2;"],
+      overwrite: true,
+    };
+    const overwritten = (await createTool.execute(overwriteArgs, exec)) as { operation: string };
+    expect(overwritten.operation).toBe("overwrite");
+    const overwriteMeta = createTool.output.presentationMeta?.(
+      overwriteArgs,
+      overwritten as never,
+    ) as { diffs: Array<{ path: string; oldText: string | null; newText: string }> };
+    expect(overwriteMeta.diffs).toHaveLength(1);
+    expect(overwriteMeta.diffs[0]?.newText).toContain("export const a = 10;");
+    expect(
+      createTool.presentResult?.(overwriteArgs, {
+        isError: false,
+        content: [],
+        meta: overwriteMeta,
+      })?.card,
+    ).toBe("diff");
+    const skipped = await h.call<{ operation: string }>("create_file", overwriteArgs);
+    expect(skipped.operation).toBe("skipped");
+
+    // 2. move_file moves cleanly, rejects self-move / existing dest without overwrite / symlink.
+    const moved = await h.call<{ from: string; to: string; overwritten: boolean }>("move_file", {
+      from: "raw.txt",
+      to: "moved/raw.txt",
+    });
+    expect(moved.overwritten).toBe(false);
+    expect(readFileSync(join(h.dir, "moved/raw.txt"), "utf8")).toBe("no-trailing-nl");
+    expect(() => statSync(join(h.dir, "raw.txt"))).toThrow();
+    await expect(
+      h.call("move_file", { from: "moved/raw.txt", to: "./moved/raw.txt" }),
+    ).rejects.toThrow(/to itself/i);
+    await expect(h.call("move_file", { from: "empty.txt", to: "moved/raw.txt" })).rejects.toThrow(
+      /already exists/i,
+    );
+    const moveOver = await h.call<{ overwritten: boolean }>("move_file", {
+      from: "empty.txt",
+      to: "moved/raw.txt",
+      overwrite: true,
+    });
+    expect(moveOver.overwritten).toBe(true);
+    expect(readFileSync(join(h.dir, "moved/raw.txt"), "utf8")).toBe("");
+
+    // 3. delete_file deletes regular files and refuses symlinks.
+    symlinkSync(join(h.dir, "nested/created.ts"), join(h.dir, "link.ts"));
+    await expect(h.call("delete_file", { path: "link.ts" })).rejects.toThrow(/symbolic link/i);
+    await expect(h.call("move_file", { from: "link.ts", to: "other.ts" })).rejects.toThrow(
+      /symbolic link/i,
+    );
+    const deleted = await h.call<{ path: string; removedLines: number }>("delete_file", {
+      path: "nested/created.ts",
+    });
+    expect(deleted.removedLines).toBe(2);
+    expect(() => statSync(join(h.dir, "nested/created.ts"))).toThrow();
+
+    expect(createTool.presentCall?.({ path: "a.ts", content: "x" })?.title).toBe("Create a.ts");
+    expect(moveTool.presentCall?.({ from: "a.ts", to: "b.ts" })?.title).toBe("Move a.ts -> b.ts");
+    expect(deleteTool.presentCall?.({ path: "a.ts" })?.title).toBe("Delete a.ts");
   });
 
   it("check runs commands concurrently and extracts diagnostics on failure", async () => {

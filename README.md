@@ -1,6 +1,6 @@
 # dsh-ptc-kit
 
-A fast, Rust-backed **Programmatic Tool Calling (PTC)** toolset for **DeepSeek Harness (DSH)** that replaces DSH's built-in `read`, `glob`, `grep`, `edit`, and `apply_patch` tools with six composable, schema-driven tools (`read`, `glob`, `grep`, `outline`, `patch`, `check`) — plus structure-aware output budgeting and mode/model-specific prompt guidance.
+A fast, Rust-backed **Programmatic Tool Calling (PTC)** toolset for **DeepSeek Harness (DSH)** that replaces DSH's built-in `read`, `glob`, `grep`, `write`, `edit`, and `apply_patch` tools with composable, schema-driven tools (`read`, `glob`, `grep`, `outline`, `patch`, `create_file`, `move_file`, `delete_file`, `check`) — plus structure-aware output budgeting and mode/model-specific prompt guidance.
 
 Designed to be mounted **inside your PTC preset** (alongside `@deepseek-ai/dsh-tool-registry-ptc`), leaving `standard`, `minimal`, and other presets completely untouched.
 
@@ -120,10 +120,13 @@ inspect({
 | `glob` | Fast `.gitignore`-aware file discovery sorted by modification time (`ignored: true` to include hidden/ignored files; `followLinks: true` to traverse symlinks). |
 | `grep` | Single-pass regex or literal content search with `line#hash` anchors, case-insensitive matching, path-relative include globs, and optional `ignored` / `followLinks` flags. |
 | `outline` | Structural code and document outlines across 59 languages and formats with symbol spans and enclosing-declaration lookup (`atLine`). |
-| `patch` | Atomic single- or multi-file edits by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, or scoped find/replace. |
-| `check` | Concurrency-safe build, test, lint, and typecheck runner with tool-specific location parsers and a generic fallback. |
+| `patch` | Atomic single- or multi-file edits to existing files by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, or scoped find/replace, with bounded hunk diff metadata for DSH UI cards. |
+| `create_file` | Create a new UTF-8 file from a string or line array (refuses existing files by default unless `overwrite: true`). |
+| `move_file` | Move or rename a regular file via `ctx.fs.moveFile` (refuses symlinks, self-moves, and existing destinations unless `overwrite: true`). |
+| `delete_file` | Delete a regular file via `ctx.fs.deleteFile` (refuses directories and symlinks). |
+| `check` | Concurrency-safe build, test, lint, and typecheck runner with compact pass/fail output and deduplicated `file:line` diagnostics. |
 
-> DSH's built-in `write` tool stays enabled for creating new files; `dsh-ptc-kit` only replaces file reading, searching, and patching.
+> Together, `patch`, `create_file`, `move_file`, and `delete_file` cover the full UTF-8 file lifecycle with flat schemas, so built-in `write`, `edit`, and `apply_patch` can all be disabled inside PTC presets.
 
 Supported `check` diagnostic parsers: `cargo`, `tsc`, `python`, `go`, `node`, `lean`, `cc`, `typst`, `latex`, `dotnet`, `jvm`, `cmake`, `terraform`, `ocaml`, `coq`, `isabelle`, `tla`, `smtlib2`, and `generic` (plus custom regex via `pattern`).
 
@@ -164,6 +167,7 @@ Inside your PTC preset (`@deepseek-ai/dsh-agent-preset`) in `~/.dsh/profiles/<pr
         name: '@deepseek-ai/dsh-tool-fs'
         config:
           read: false
+          write: false
           edit: false
           applyPatch: false
       # omit or disable tool-fs-search (replaced by dsh-ptc-kit glob/grep)
@@ -187,13 +191,16 @@ All options are optional and work out of the box with sensible defaults:
 | `grep` | `boolean` | `true` | Enable the `grep` tool. |
 | `outline` | `boolean` | `true` | Enable the `outline` tool. |
 | `patch` | `boolean` | `true` | Enable the `patch` tool. |
+| `createFile` | `boolean` | `true` | Enable the `create_file` tool. |
+| `moveFile` | `boolean` | `true` | Enable the `move_file` tool. |
+| `deleteFile` | `boolean` | `true` | Enable the `delete_file` tool. |
 | `check` | `boolean` | `true` | Enable the `check` tool. |
 | `defaultMaxGlobResults` | `number` | `2000` | Default maximum paths returned by `glob` (`0` = unlimited). |
 | `defaultMaxGrepMatches` | `number` | `500` | Default maximum matches returned by `grep` (`0` = unlimited). |
 | `promptGuide` | `string \| { ptc?: string; standard?: string }` | *(none)* | Workflow guide markdown injected after tool schemas (no prompt prose is hardcoded in plugin source). |
 | `modelGuidance` | `boolean` | `true` | Master toggle for configured `modelRules` (`false` disables all rules without deleting them from config). |
 | `modelRules` | `ModelPromptRule[]` | `[]` | Model-specific guidance rules configured in `cordis.patch.yml`. |
-| `outputBudget` | `boolean \| OutputBudgetConfig` | `true` | Structure-aware output budgeting for PTC `run_code` (`maxBytes`: 24 KiB) and compact persisted logs for read-only sub-calls (`dispatchLogMaxBytes`: 1024 B; `0` disables). Set `false` to disable. |
+| `outputBudget` | `boolean \| OutputBudgetConfig` | `true` | Structure-aware output budgeting for PTC `run_code` (`maxBytes`: 24 KiB) plus tiered persisted `tool/ptc-dispatch` log trimming (`dispatchLogSummaryMaxBytes`: 256 B single-line summary for navigation/context tools; `dispatchLogMaxBytes`: 1024 B cap for general sub-calls; `0` disables). Set `false` to disable. |
 
 ## Prompt & Model Guidance
 
@@ -220,20 +227,21 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
     outputBudget:
       maxBytes: 24576
       dispatchLogMaxBytes: 1024
+      dispatchLogSummaryMaxBytes: 256
     promptGuide: |
       ## Tool Calls
 
       - **Workflow**: Use `run_code` as a TypeScript orchestration program — not a thin wrapper around shell pipelines or throwaway CLI-glue scripts. Pack every deterministic step up to the next semantic decision into one invocation:
-        - Batch independent parallel-safe calls (`tools.glob`, `tools.grep`, `tools.outline`, `tools.read`, `tools.check`) into their own `Promise.all` / `Promise.allSettled` phase ahead of exclusive calls (`tools.patch`, `tools.write`, `tools.bash`), so exclusive barriers never split a concurrent read batch.
+        - Batch independent parallel-safe calls (`tools.glob`, `tools.grep`, `tools.outline`, `tools.read`, `tools.check`) into their own `Promise.all` / `Promise.allSettled` phase ahead of exclusive calls (`tools.patch`, `tools.create_file`, `tools.move_file`, `tools.delete_file`, `tools.bash`), so exclusive barriers never split a concurrent read batch.
         - Keep each `tools.bash` call to one external program (e.g., `git`, `ssh`, `node`, `python3`, `duckdb`), never a multi-command shell blob (`;`, `&&`, shell loops, `awk`/`sed`/`cut`/`head`/`tail`, `cat`/`find`/`grep`). Every `tools.bash` call is exclusive and runs serially: `await` short commands in sequence inside one program to save round trips. Prefer `tools.check` for build/test/typecheck/lint verification (multiple independent `tools.check` calls overlap concurrently under `Promise.all`); to overlap arbitrary slow non-check commands, start `tools.bash({ run_in_background: true })` and collect with `Promise.all(ids.map(id => tools.job_output({ job_id: id, wait: true })))`.
         - Do control flow, parsing, filtering, and aggregation of tool outputs and normal workspace files directly in TypeScript inside `run_code`. For very large files or heavy data analysis (large CSV/Parquet/JSONL/logs), run a dedicated Node, Python, or DuckDB script via `tools.bash` and inspect only its compact summary.
       - **Context boundary**: Reading and filtering inside `run_code` costs zero context tokens; crossing `inspect(...)` does.
         - Discover with `tools.glob` / `tools.grep` (pass backslash regexes via ``String.raw`...` ``). On unfamiliar large files (>150 lines) or docs, call `tools.outline` first, use `atLine` to resolve a grep hit to its innermost declaration, then slice exact spans with `tools.read({ path, start, end })`.
         - Use `f.text` for `JSON.parse`/config parsing, `f.lines` for TS filtering, and inspect `f.formatted` (never full `read`/`outline`/`grep` objects) when surfacing code.
-        - On passing `tools.check`, inspect a minimal status (`{ ok: true, durationMs }`); on failure, inspect `check.diagnostics` and read implicated windows via `check.locations` in the same turn. After `tools.write`, inspect only `{ path, operation }`.
-      - **Edits**: Modify existing files through `tools.patch` (atomic preflight across all files before writing; never rewrite surrounding lines just to insert):
+        - On passing `tools.check`, inspect a minimal status (`{ ok: true, durationMs }`); on failure, inspect `check.diagnostics` and read implicated windows via `check.locations` in the same turn.
+      - **Edits & file lifecycle**: Modify existing files through `tools.patch` (atomic preflight across all files before writing; never rewrite surrounding lines just to insert):
         - Prefer `symbol` / `beforeSymbol` / `afterSymbol` for whole-function/section rewrites or deletions (`lines: []`), and `from` / `to` / `before` / `after` with fresh `line#hash` refs for exact line edits. Reserve `find`/`replace` for short single-line unique anchors or `{ in, find, replace }` — never paste multi-line source blocks into `find`.
-        - When you know the target file but lack a fresh `line#hash`, call `tools.read`, extract `line.ref` from `f.lines`, and call `tools.patch` in the same `run_code` turn. After `tools.patch`, if another edit follows, prefetch the next target's fresh `line#hash` via `tools.read`/`tools.outline` at the end of the same `run_code` turn (re-read before any second edit pass on the same file). Use `tools.write` only for new files, and `tools.bash` (`rm` / `git mv`) for deleting or moving files.
+        - When you know the target file but lack a fresh `line#hash`, call `tools.read`, extract `line.ref` from `f.lines`, and call `tools.patch` in the same `run_code` turn. Use `tools.create_file` for new files (refuses existing files unless `overwrite: true`), `tools.move_file` for renaming/moving, and `tools.delete_file` for deleting.
       - **Runtime**: Use absolute `file://` URLs for local `await import(...)`, pass explicit executable paths and `env` (including `PATH`) when spawning child processes directly, and read small config/structured files in full before parsing.
 
       ### Examples
@@ -366,7 +374,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       - id: claude-ptc-discipline
         model: '^claude-'
         mode: ptc
-        text: '- Never invoke `write`, `read`, `patch`, or `bash` directly as top-level tools — call everything inside `run_code` via `tools.*`, and prefer `tools.check` over raw `tools.bash` for build/test checks.'
+        text: '- Never invoke `create_file`, `read`, `patch`, or `bash` directly as top-level tools — call everything inside `run_code` via `tools.*`, and prefer `tools.check` over raw `tools.bash` for build/test checks.'
 ```
 
 ## Output Budgeting (PTC `run_code`)
@@ -376,7 +384,7 @@ Enabled by default (`outputBudget: true`), `dsh-ptc-kit` applies structure-aware
 - **Fair water-filling across `inspect(...)` & top-level fields (default 24 KiB)**: Splits multiple `inspect(...)` logs and top-level `util.inspect` / JSON objects & arrays so small fields stay 100% verbatim while oversized fields fill the remaining budget on clean line boundaries.
 - **Large collections & mixed media**: Huge arrays/objects keep complete head and tail items with an omission count, and `image` blocks are preserved untouched.
 - **Lossless spill recovery**: Full outputs are saved to DSH's `spillStore` (falling back to a local temp directory if unavailable), and every omission marker includes exact 1-based line numbers ready for `read({ path, start, end })`.
-- **Compact read-only sub-call logs (default 1024 B)**: Trims persisted `tool/ptc-dispatch` log copies of `read`, `grep`, `glob`, and `outline` sub-calls to a 1 KiB preview without creating spill files — keeping the session database lean while leaving the full values returned to `run_code` and all error/write/check logs untouched (`dispatchLogMaxBytes: 0` disables).
+- **Tiered sub-call dispatch logs (default 256 B summary / 1024 B general)**: Summarizes persisted `tool/ptc-dispatch` log copies of high-frequency navigation and context-loading sub-calls (`read`, `grep`, `glob`, `outline`, `skill`, `list_agents`, `memory`, `history`) to a single header line (`dispatchLogSummaryMaxBytes`: 256 B), and caps general sub-calls (`bash`, `check`, `job_output`, `mcp__hub__call`, etc.) at `dispatchLogMaxBytes` (1024 B) without creating spill files — keeping `sessions.sqlite` lean while leaving live `run_code` return values, errors, and mutation/state tool logs (`patch`, `create_file`, `move_file`, `delete_file`, `todo_write`, `ask_user_question`) untouched (`dispatchLogMaxBytes: 0` disables).
 
 ## Supported Languages & Grammars
 

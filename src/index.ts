@@ -10,6 +10,7 @@ import { applyGlobTool } from "./glob.js";
 import { applyGrepTool } from "./grep.js";
 import { applyOutlineTool } from "./outline.js";
 import { applyPatchTool } from "./patch.js";
+import { applyCreateFileTool, applyDeleteFileTool, applyMoveFileTool } from "./file-ops.js";
 import { applyReadTool } from "./read.js";
 import { applyPromptGuidance } from "./prompt.js";
 import type { ModelPromptRule, PromptGuideConfig } from "./prompt.js";
@@ -30,6 +31,12 @@ export interface Config {
   outline?: boolean;
   /** Register atomic symbol/hash `patch` tool. Defaults to true. */
   patch?: boolean;
+  /** Register `create_file` tool (refuses overwrite by default). Defaults to true. */
+  createFile?: boolean;
+  /** Register `move_file` tool. Defaults to true. */
+  moveFile?: boolean;
+  /** Register `delete_file` tool. Defaults to true. */
+  deleteFile?: boolean;
   /** Register concurrent bounded `check` tool. Defaults to true. */
   check?: boolean;
   /** Default max paths returned by `glob` (0 = unlimited). Defaults to 2000. */
@@ -52,6 +59,9 @@ export const Config: z<Config> = z.object({
   grep: z.boolean().default(true),
   outline: z.boolean().default(true),
   patch: z.boolean().default(true),
+  createFile: z.boolean().default(true),
+  moveFile: z.boolean().default(true),
+  deleteFile: z.boolean().default(true),
   check: z.boolean().default(true),
   defaultMaxGlobResults: z.number().default(2000),
   defaultMaxGrepMatches: z.number().default(500),
@@ -77,6 +87,7 @@ export const Config: z<Config> = z.object({
         enabled: z.boolean(),
         maxBytes: z.number(),
         dispatchLogMaxBytes: z.number(),
+        dispatchLogSummaryMaxBytes: z.number(),
       }),
     ])
     .default(true),
@@ -90,6 +101,9 @@ export function apply(ctx: Context, config: Config): void {
   if (config.grep !== false) applyGrepTool(ctx, maxGrep);
   if (config.outline !== false) applyOutlineTool(ctx);
   if (config.patch !== false) applyPatchTool(ctx);
+  if (config.createFile !== false) applyCreateFileTool(ctx);
+  if (config.moveFile !== false) applyMoveFileTool(ctx);
+  if (config.deleteFile !== false) applyDeleteFileTool(ctx);
   if (config.check !== false) applyCheckTool(ctx);
   if (typeof ctx.on === "function") {
     applyOutputBudget(ctx, resolveOutputBudgetConfig(config.outputBudget));
@@ -119,6 +133,7 @@ export type {
 } from "./prompt.js";
 export {
   DEFAULT_DISPATCH_LOG_MAX_BYTES,
+  DEFAULT_DISPATCH_LOG_SUMMARY_MAX_BYTES,
   DEFAULT_PTC_MAX_BYTES,
   applyOutputBudget,
   resolveOutputBudgetConfig,
