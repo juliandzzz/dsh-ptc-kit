@@ -60,6 +60,8 @@ pub struct CheckLocation {
 pub struct DiagResponse {
     pub diagnostics: String,
     pub locations: Vec<CheckLocation>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 pub fn analyze(req: &DiagRequest) -> DiagResponse {
@@ -67,20 +69,33 @@ pub fn analyze(req: &DiagRequest) -> DiagResponse {
         Some(name) => Tool::from_name(name).unwrap_or(Tool::Generic),
         None => Tool::infer(&req.command),
     };
+    let (diagnostics, truncated) = if req.skip_diagnostics {
+        (String::new(), false)
+    } else {
+        bounded_diagnostics(&req.text, tool, req.max_chars)
+    };
     DiagResponse {
-        diagnostics: if req.skip_diagnostics {
-            String::new()
-        } else {
-            bounded_diagnostics(&req.text, req.max_chars)
-        },
+        diagnostics,
         locations: extract_locations(&req.text, tool),
+        truncated,
     }
 }
 
-/// End-of-output window around the first error anchor, truncated to `max_chars`.
-fn bounded_diagnostics(text: &str, max_chars: usize) -> String {
+/// Bounded failure diagnostics, with structured filtering for noisy toolchains like Lean/Lake.
+fn bounded_diagnostics(text: &str, tool: Tool, max_chars: usize) -> (String, bool) {
     if text.is_empty() {
-        return String::new();
+        return (String::new(), false);
+    }
+    if tool == Tool::Lean {
+        return lean_diagnostics(text, max_chars);
+    }
+    bounded_window(text, max_chars)
+}
+
+/// End-of-output window around the first error anchor, truncated to `max_chars`.
+fn bounded_window(text: &str, max_chars: usize) -> (String, bool) {
+    if text.is_empty() {
+        return (String::new(), false);
     }
     let normalized = text.replace("\r\n", "\n");
     let mut lines: Vec<&str> = normalized.split('\n').collect();
@@ -94,11 +109,14 @@ fn bounded_diagnostics(text: &str, max_chars: usize) -> String {
         ),
         None => (lines.len().saturating_sub(WINDOW_FALLBACK), lines.len()),
     };
-    lines[start..end]
-        .join("\n")
-        .chars()
-        .take(max_chars)
-        .collect()
+    truncate_chars(&lines[start..end].join("\n"), max_chars)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    (out, truncated)
 }
 
 /// Whether `line` is the first error line (`DEFAULT_CHECK_ERROR_RE`).
@@ -189,6 +207,17 @@ fn has_colon_after(line: &str, end: usize) -> bool {
         for (offset, _) in line[spaced..].match_indices(']') {
             let close = spaced + offset;
             if close > spaced + 1 && colon_after_spaces(bytes, close + 1) {
+                return true;
+            }
+        }
+    }
+    if bytes.get(spaced) == Some(&b'(') {
+        for (offset, _) in line[spaced..].match_indices(')') {
+            let close = spaced + offset;
+            if close > spaced + 1
+                && !line[spaced + 1..close].bytes().any(is_space_byte)
+                && colon_after_spaces(bytes, close + 1)
+            {
                 return true;
             }
         }
@@ -537,9 +566,386 @@ fn go_loc(line: &str) -> Option<RawLoc> {
     ext_loc(line, &[".go"], NO_SPACE_OR_PAREN, Tail::TrailingColon, "")
 }
 
-/// `path.lean:line:col: error`.
+/// `error[(code)]: path.lean:line:col:` (Lake) and `path.lean:line:col: error[(code)]` (direct `lean`).
 fn lean_loc(line: &str) -> Option<RawLoc> {
-    ext_loc(line, &[".lean"], NO_SPACE, Tail::RequiredColumn, ": error")
+    if let Some((LeanSeverity::Error, rest)) = strip_lean_severity_prefix(line.trim_start()) {
+        let token_end = rest
+            .bytes()
+            .position(is_space_byte)
+            .unwrap_or(rest.len());
+        if let Some(raw) = ext_loc(
+            &rest[..token_end],
+            &[".lean"],
+            NO_SPACE,
+            Tail::RequiredColumn,
+            ":",
+        ) {
+            return Some(raw);
+        }
+    }
+    parse_direct_lean_header(line, false)
+        .filter(|(_, severity)| *severity == LeanSeverity::Error)
+        .map(|(raw, _)| raw)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeanSeverity {
+    Error,
+    Warning,
+    Info,
+    Trace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeanEntryKind {
+    Error,
+    ProcessExitError,
+    BuildFailed,
+    Warning,
+    Info,
+    Trace,
+    Progress { failed: bool },
+    FailureSummary,
+    Other,
+}
+
+struct LeanEntry<'a> {
+    kind: LeanEntryKind,
+    lines: Vec<&'a str>,
+    failed_header: Option<&'a str>,
+}
+
+/// Filter Lake/Lean build chatter (`trace: .>`, progress lines, warnings, `info:` hints)
+/// while keeping complete multi-line error entries and goal states.
+fn lean_diagnostics(text: &str, max_chars: usize) -> (String, bool) {
+    let stripped = strip_ansi(text);
+    let normalized = stripped.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let entries = parse_lean_entries(&lines);
+
+    let errors: Vec<&LeanEntry<'_>> = entries
+        .iter()
+        .filter(|entry| entry.kind == LeanEntryKind::Error)
+        .collect();
+    if !errors.is_empty() {
+        let mut out: Vec<&str> = Vec::new();
+        let mut emitted_header: Option<&str> = None;
+        for entry in errors {
+            let has_path = entry.lines.first().is_some_and(|first| has_lean_error_path(first));
+            if !has_path
+                && let Some(header) = entry.failed_header
+                && emitted_header != Some(header)
+            {
+                out.push(header);
+                emitted_header = Some(header);
+            }
+            out.extend_from_slice(&entry.lines);
+        }
+        return truncate_chars(&out.join("\n"), max_chars);
+    }
+
+    let has_other_or_crash = entries.iter().any(|entry| {
+        matches!(
+            entry.kind,
+            LeanEntryKind::Other | LeanEntryKind::ProcessExitError
+        )
+    });
+    if has_other_or_crash {
+        let mut kept: Vec<&str> = Vec::new();
+        for entry in &entries {
+            match entry.kind {
+                LeanEntryKind::Trace
+                | LeanEntryKind::Info
+                | LeanEntryKind::Warning
+                | LeanEntryKind::Progress { failed: false } => {}
+                LeanEntryKind::Progress { failed: true }
+                | LeanEntryKind::ProcessExitError
+                | LeanEntryKind::FailureSummary
+                | LeanEntryKind::BuildFailed
+                | LeanEntryKind::Other
+                | LeanEntryKind::Error => kept.extend_from_slice(&entry.lines),
+            }
+        }
+        if !kept.is_empty() {
+            return bounded_window(&kept.join("\n"), max_chars);
+        }
+    }
+
+    let warnings: Vec<&LeanEntry<'_>> = entries
+        .iter()
+        .filter(|entry| entry.kind == LeanEntryKind::Warning)
+        .collect();
+    if !warnings.is_empty() {
+        let mut out: Vec<&str> = Vec::new();
+        for entry in warnings {
+            out.extend_from_slice(&entry.lines);
+        }
+        for entry in &entries {
+            if entry.kind == LeanEntryKind::BuildFailed {
+                out.extend_from_slice(&entry.lines);
+            }
+        }
+        return truncate_chars(&out.join("\n"), max_chars);
+    }
+
+    let kept: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.kind != LeanEntryKind::Trace)
+        .flat_map(|entry| entry.lines.iter().copied())
+        .collect();
+    if kept.is_empty() {
+        bounded_window(&normalized, max_chars)
+    } else {
+        bounded_window(&kept.join("\n"), max_chars)
+    }
+}
+
+fn parse_lean_entries<'a>(lines: &[&'a str]) -> Vec<LeanEntry<'a>> {
+    let mut entries: Vec<LeanEntry<'a>> = Vec::new();
+    let mut current_failed_header: Option<&'a str> = None;
+
+    for &line in lines {
+        if let Some(kind) = classify_lean_entry_start(line) {
+            match kind {
+                LeanEntryKind::Progress { failed: true } => current_failed_header = Some(line),
+                LeanEntryKind::Progress { failed: false } | LeanEntryKind::FailureSummary => {
+                    current_failed_header = None;
+                }
+                _ => {}
+            }
+            entries.push(LeanEntry {
+                kind,
+                lines: vec![line],
+                failed_header: current_failed_header,
+            });
+            continue;
+        }
+
+        let attaches = entries.last().is_some_and(|entry| match entry.kind {
+            LeanEntryKind::Error
+            | LeanEntryKind::Warning
+            | LeanEntryKind::Info
+            | LeanEntryKind::Other => true,
+            LeanEntryKind::FailureSummary => line.starts_with("- ") || line.trim().is_empty(),
+            LeanEntryKind::Progress { .. }
+            | LeanEntryKind::Trace
+            | LeanEntryKind::ProcessExitError
+            | LeanEntryKind::BuildFailed => false,
+        });
+        if attaches {
+            if let Some(last) = entries.last_mut() {
+                last.lines.push(line);
+            }
+        } else if !line.trim().is_empty() {
+            entries.push(LeanEntry {
+                kind: LeanEntryKind::Other,
+                lines: vec![line],
+                failed_header: current_failed_header,
+            });
+        }
+    }
+
+    for entry in &mut entries {
+        while entry.lines.len() > 1 && entry.lines.last().is_some_and(|l| l.trim().is_empty()) {
+            entry.lines.pop();
+        }
+    }
+    entries
+}
+
+fn classify_lean_entry_start(line: &str) -> Option<LeanEntryKind> {
+    if line.is_empty() || line.as_bytes()[0].is_ascii_whitespace() {
+        return None;
+    }
+    if let Some((severity, rest)) = strip_lean_severity_prefix(line) {
+        return Some(match severity {
+            LeanSeverity::Error => {
+                if rest == "build failed" {
+                    LeanEntryKind::BuildFailed
+                } else if is_lake_process_exit_error(rest) {
+                    LeanEntryKind::ProcessExitError
+                } else {
+                    LeanEntryKind::Error
+                }
+            }
+            LeanSeverity::Warning => LeanEntryKind::Warning,
+            LeanSeverity::Info => LeanEntryKind::Info,
+            LeanSeverity::Trace => LeanEntryKind::Trace,
+        });
+    }
+    if let Some((_, severity)) = parse_direct_lean_header(line, true) {
+        return Some(match severity {
+            LeanSeverity::Error => LeanEntryKind::Error,
+            LeanSeverity::Warning => LeanEntryKind::Warning,
+            LeanSeverity::Info => LeanEntryKind::Info,
+            LeanSeverity::Trace => LeanEntryKind::Trace,
+        });
+    }
+    if let Some(failed) = is_lake_progress_line(line) {
+        return Some(LeanEntryKind::Progress { failed });
+    }
+    if line.starts_with("Some required ")
+        && (line.ends_with(" logged failures:") || line.ends_with(" logged warnings:"))
+    {
+        return Some(LeanEntryKind::FailureSummary);
+    }
+    None
+}
+
+fn is_lake_process_exit_error(rest: &str) -> bool {
+    rest.starts_with("Lean exited with code ")
+        || ((rest.starts_with("external command ") || rest.starts_with("command "))
+            && rest.contains(" exited with code "))
+}
+
+/// Match column-0 Lake/Lean severity prefixes: `error:`, `error(code):`, `warning:`,
+/// `warning(code):`, `info:`, and `trace:`.
+fn strip_lean_severity_prefix(line: &str) -> Option<(LeanSeverity, &str)> {
+    let (severity, rest, allow_code) = if let Some(rest) = line.strip_prefix("error") {
+        (LeanSeverity::Error, rest, true)
+    } else if let Some(rest) = line.strip_prefix("warning") {
+        (LeanSeverity::Warning, rest, true)
+    } else if let Some(rest) = line.strip_prefix("info") {
+        (LeanSeverity::Info, rest, false)
+    } else {
+        (LeanSeverity::Trace, line.strip_prefix("trace")?, false)
+    };
+    let after_code = if allow_code && let Some(inner) = rest.strip_prefix('(') {
+        let close = inner.find(')')?;
+        if close == 0 || inner[..close].bytes().any(is_space_byte) {
+            return None;
+        }
+        &inner[close + 1..]
+    } else {
+        rest
+    };
+    let tail = after_code.strip_prefix(':')?;
+    if !tail.is_empty() && !tail.starts_with(' ') {
+        return None;
+    }
+    Some((severity, tail.trim_start_matches(' ')))
+}
+
+/// Match direct `lean` output: `path.lean:line:col: (error|warning|info)[(code)][: ...]`,
+/// plus minimal `path.lean:line:col: error` without a trailing colon.
+fn parse_direct_lean_header(line: &str, start_only: bool) -> Option<(RawLoc, LeanSeverity)> {
+    let bytes = line.as_bytes();
+    for (start, end) in runs(line, &|byte| !NO_SPACE.contains(&byte)) {
+        if start_only && start != 0 {
+            break;
+        }
+        let mut best = None;
+        for at in start + 1..end {
+            let Some(rest) = line.get(at..) else {
+                continue;
+            };
+            if !rest.starts_with(".lean") {
+                continue;
+            }
+            let after_ext = at + ".lean".len();
+            let Some((line_no, col, cursor)) =
+                tail_after_extension(bytes, after_ext, Tail::RequiredColumn)
+            else {
+                continue;
+            };
+            let Some(after_colon) = line.get(cursor..).and_then(|s| s.strip_prefix(": ")) else {
+                continue;
+            };
+            let severity = if let Some((sev, _)) = strip_lean_severity_prefix(after_colon) {
+                sev
+            } else if after_colon == "error" {
+                LeanSeverity::Error
+            } else if after_colon == "warning" {
+                LeanSeverity::Warning
+            } else if after_colon == "info" {
+                LeanSeverity::Info
+            } else {
+                continue;
+            };
+            best = Some((
+                RawLoc {
+                    path: line[start..after_ext].to_string(),
+                    line_no,
+                    col,
+                },
+                severity,
+            ));
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+fn has_lean_error_path(line: &str) -> bool {
+    if lean_loc(line).is_some() {
+        return true;
+    }
+    let Some((LeanSeverity::Error, rest)) = strip_lean_severity_prefix(line) else {
+        return false;
+    };
+    let token_end = rest.bytes().position(is_space_byte).unwrap_or(rest.len());
+    rest[..token_end].ends_with(".lean:")
+}
+
+/// Recognize Lake job status lines (`✔`/`⚠`/`✖`/`ℹ [n/m] ...` or `[n/m] Built ...`).
+/// Returns `Some(true)` for a failing (`✖`) status line and `Some(false)` for non-failing ones.
+fn is_lake_progress_line(line: &str) -> Option<bool> {
+    let (failed, rest) = if let Some(rest) = line.strip_prefix("✖ ") {
+        (true, rest)
+    } else if let Some(rest) = line
+        .strip_prefix("✔ ")
+        .or_else(|| line.strip_prefix("⚠ "))
+        .or_else(|| line.strip_prefix("ℹ "))
+    {
+        (false, rest)
+    } else {
+        return is_lake_job_verb(strip_lake_counter(line)?).then_some(false);
+    };
+    if strip_lake_counter(rest).is_some() || is_lake_job_verb(rest) {
+        return Some(failed);
+    }
+    None
+}
+
+fn strip_lake_counter(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('[')?;
+    let (_, slash) = digits_at(inner.as_bytes(), 0)?;
+    if inner.as_bytes().get(slash) != Some(&b'/') {
+        return None;
+    }
+    let (_, close) = digits_at(inner.as_bytes(), slash + 1)?;
+    let rest = inner.get(close..)?.strip_prefix(']')?;
+    rest.strip_prefix(' ')
+}
+
+fn is_lake_job_verb(text: &str) -> bool {
+    [
+        "Built ",
+        "Building ",
+        "Replayed ",
+        "Replaying ",
+        "Running ",
+        "Ran ",
+        "Fetched ",
+        "Fetching ",
+        "Compiled ",
+        "Compiling ",
+        "Linked ",
+        "Linking ",
+        "Checked ",
+        "Checking ",
+        "Computed ",
+        "Computing ",
+        "Created ",
+        "Creating ",
+    ]
+    .iter()
+    .any(|verb| text.starts_with(verb))
 }
 
 /// `(┌─|-->) path:line[:col]`.

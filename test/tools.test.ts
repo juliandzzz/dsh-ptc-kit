@@ -595,6 +595,45 @@ describe("dsh-ptc-kit plugin", () => {
     expect(result.locations).toMatchObject([{ path: "proof.v", line: 12 }]);
     expect(result.diagnostics.length).toBeLessThanOrEqual(42);
   });
+
+  it("filters Lake/Lean build chatter and extracts Lake error locations", async () => {
+    const result = await h.call<{
+      ok: boolean;
+      truncated: boolean;
+      diagnostics: string;
+      locations: Array<{ path: string; line: number; col?: number }>;
+    }>("check", {
+      command: [
+        "printf '%s\\n'",
+        "'⚠ [9056/9059] Built Spike.WedinFree (6.5s)'",
+        "'warning: Spike/WedinFree.lean: imports `Mathlib`'",
+        "'✖ [9057/9059] Building Spike.MisrAndSsc (6.9s)'",
+        "'warning: Spike/MisrAndSsc.lean: imports `Mathlib`'",
+        "'trace: .> LEAN_PATH=/a:/b /bin/lean Spike/MisrAndSsc.lean --json'",
+        "'error: Spike/MisrAndSsc.lean:11:4: failed to compile definition'",
+        "'info: Spike/MisrAndSsc.lean:66:51: Try this:'",
+        "'  [apply] ring_nf'",
+        "'error: Spike/MisrAndSsc.lean:66:48: unsolved goals'",
+        "'⊢ 0 = 1'",
+        "'error: build failed'",
+        ">&2; exit 1",
+      ].join(" "),
+      tool: "lean",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.truncated).toBe(false);
+    expect(result.diagnostics).toBe(
+      [
+        "error: Spike/MisrAndSsc.lean:11:4: failed to compile definition",
+        "error: Spike/MisrAndSsc.lean:66:48: unsolved goals",
+        "⊢ 0 = 1",
+      ].join("\n"),
+    );
+    expect(result.locations).toEqual([
+      { path: "Spike/MisrAndSsc.lean", line: 11, col: 4 },
+      { path: "Spike/MisrAndSsc.lean", line: 66, col: 48 },
+    ]);
+  });
 });
 
 describe("prompt guidance and model rules", () => {
