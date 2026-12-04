@@ -1,6 +1,6 @@
 //! Behavioral contract for diagnostic slicing and multi-toolchain location extraction.
 
-use ptc_kit::diag::{CheckLocation, DiagRequest, DiagResponse, analyze};
+use ptc_kit::diag::{analyze, CheckLocation, DiagRequest, DiagResponse};
 
 fn request(text: &str, tool: Option<&str>, command: &str) -> DiagRequest {
     DiagRequest {
@@ -153,6 +153,27 @@ fn lean_zero_column_becomes_no_column() {
     );
     // The Lean parser needs the `: error` suffix and an explicit column.
     assert!(parse("/app/Foo.lean:12: error: nope", "lean").is_empty());
+}
+
+#[test]
+fn lean_parses_lake_prefix_and_named_error_codes() {
+    let text = "\
+warning: Spike/MisrAndSsc.lean:10:2: unused variable
+info: Spike/MisrAndSsc.lean:66:51: Try this:
+error: Spike/MisrAndSsc.lean:11:4: failed to compile definition
+error: Spike/MisrAndSsc.lean:12:0: zero column error
+error(lean.unknownIdentifier): Spike/MisrAndSsc.lean:20:8: unknown identifier
+/app/Foo.lean:3:18: error(lean.unknownIdentifier): Unknown identifier `x`";
+    assert_eq!(
+        parse(text, "lean"),
+        vec![
+            loc("Spike/MisrAndSsc.lean", 11, Some(4)),
+            loc("Spike/MisrAndSsc.lean", 12, None),
+            loc("Spike/MisrAndSsc.lean", 20, Some(8)),
+            loc("/app/Foo.lean", 3, Some(18)),
+        ]
+    );
+    assert!(parse("error: failed to import Foo.lean:1:2:", "lean").is_empty());
 }
 
 #[test]
@@ -598,6 +619,7 @@ fn diagnostics_anchor_on_every_supported_error_shape() {
         "error TS2322: wrong type",
         "error[E0308]: mismatched types",
         "error [E0308]: mismatched types",
+        "error(lean.unknownIdentifier): unknown",
         "CMake Error at CMakeLists.txt:3",
         "FAILED tests::it_works",
         "thread 'main' panicked at src/lib.rs:1:1",
@@ -714,13 +736,11 @@ line 4, col 9 to line 4, col 9 of module Foo
     );
 
     assert!(parse("line 4, col 9 to line 4, col 9 of module ParseError", "tla").is_empty());
-    assert!(
-        parse(
-            "Parsing file /tmp/spec/Other.tla\nline 4, col 9 to line 4, col 9 of module Foo",
-            "tla"
-        )
-        .is_empty()
-    );
+    assert!(parse(
+        "Parsing file /tmp/spec/Other.tla\nline 4, col 9 to line 4, col 9 of module Foo",
+        "tla"
+    )
+    .is_empty());
     assert_eq!(
         parse(
             "Parsing module Bar in file /tmp/spec/Bar.tla\n\
@@ -748,20 +768,16 @@ fn smtlib2_parses_cvc5_paths_and_rejects_pathless_solver_errors() {
         ),
         vec![loc("/tmp/smt/bad.smt2", 4, Some(31))]
     );
-    assert!(
-        parse(
-            "(error \"line 3 column 11: unknown constant y\")\nsat",
-            "smtlib2"
-        )
-        .is_empty()
-    );
-    assert!(
-        parse(
-            "(error \"Parse Error: <stdin>:1.10: unknown constant y\")",
-            "smtlib2"
-        )
-        .is_empty()
-    );
+    assert!(parse(
+        "(error \"line 3 column 11: unknown constant y\")\nsat",
+        "smtlib2"
+    )
+    .is_empty());
+    assert!(parse(
+        "(error \"Parse Error: <stdin>:1.10: unknown constant y\")",
+        "smtlib2"
+    )
+    .is_empty());
 }
 
 #[test]
@@ -818,11 +834,161 @@ fn explicit_formal_tools_override_commands() {
 fn generic_parser_does_not_absorb_formal_locations() {
     assert!(parse("line 4, col 9 to line 4, col 9 of module Foo", "generic").is_empty());
     assert!(parse("(error \"Parse Error: bad.smt2:7.29: x\")", "generic").is_empty());
-    assert!(
-        parse(
-            "*** Inner syntax error (line 5 of \"Scratch.thy\")",
-            "generic"
+    assert!(parse(
+        "*** Inner syntax error (line 5 of \"Scratch.thy\")",
+        "generic"
+    )
+    .is_empty());
+}
+
+#[test]
+fn lean_diagnostics_strip_lake_noise_and_extract_locations() {
+    let text = concat!(
+        "⚠ [9056/9059] Built Spike.WedinFree (6.5s)\n",
+        "warning: Spike/WedinFree.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file\n",
+        "✖ [9057/9059] Building Spike.MisrAndSsc (6.9s)\n",
+        "warning: Spike/MisrAndSsc.lean: imports `Mathlib` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file\n",
+        "trace: .> LEAN_PATH=/Users/dzz/projects/spike/.lake/packages/Cli/.lake/build/lib/lean:/Users/dzz/projects/lean/mathlib4/.lake/build/lib/lean /Users/dzz/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean /Users/dzz/projects/spike/Spike/MisrAndSsc.lean --json\n",
+        "error: Spike/MisrAndSsc.lean:11:4: failed to compile definition, consider marking it as 'noncomputable'\n",
+        "info: Spike/MisrAndSsc.lean:66:51: Try this:\n",
+        "  [apply] ring_nf\n",
+        "  \n",
+        "  The `ring` tactic failed to close the goal.\n",
+        "error: Spike/MisrAndSsc.lean:66:48: unsolved goals\n",
+        "u : ℝ\n",
+        "trace : ℝ\n",
+        "⊢ u ^ 2 = 0\n",
+        "error: Spike/MisrAndSsc.lean:89:67: failed to prove positivity\n",
+        "error: Lean exited with code 1\n",
+        "Some required targets logged failures:\n",
+        "- Spike.MisrAndSsc\n",
+        "error: build failed\n"
+    );
+    let resp = analyze(&request(text, None, "lake build"));
+    assert_eq!(
+        resp.diagnostics,
+        concat!(
+            "error: Spike/MisrAndSsc.lean:11:4: failed to compile definition, consider marking it as 'noncomputable'\n",
+            "error: Spike/MisrAndSsc.lean:66:48: unsolved goals\n",
+            "u : ℝ\n",
+            "trace : ℝ\n",
+            "⊢ u ^ 2 = 0\n",
+            "error: Spike/MisrAndSsc.lean:89:67: failed to prove positivity"
         )
-        .is_empty()
+    );
+    assert_eq!(
+        resp.locations,
+        vec![
+            loc("Spike/MisrAndSsc.lean", 11, Some(4)),
+            loc("Spike/MisrAndSsc.lean", 66, Some(48)),
+            loc("Spike/MisrAndSsc.lean", 89, Some(67)),
+        ]
+    );
+    assert!(!resp.truncated);
+}
+
+#[test]
+fn lean_diagnostics_handle_wfail_direct_lean_and_crashes() {
+    // 1. `--wfail`: warning-only build failure preserves warnings and build failed.
+    let wfail = concat!(
+        "⚠ [2/3] Replaying Probe.Ok\n",
+        "trace: .> LEAN_PATH=/tmp/x /bin/lean Probe/Ok.lean --json\n",
+        "warning: Probe/Ok.lean:1:4: declaration uses `sorry`\n",
+        "Some required targets logged failures:\n",
+        "- Probe.Ok\n",
+        "error: build failed\n"
+    );
+    let wfail_resp = analyze(&request(wfail, None, "lake build --wfail"));
+    assert_eq!(
+        wfail_resp.diagnostics,
+        "warning: Probe/Ok.lean:1:4: declaration uses `sorry`\nerror: build failed"
+    );
+    assert!(wfail_resp.locations.is_empty());
+
+    // 2. Direct `lean`: drops warnings, keeps named & plain error bodies (including blank lines).
+    let direct = concat!(
+        "/tmp/Bad.lean:1:12: warning: unused variable\n\nHint: rename to `_`\n",
+        "/tmp/Bad.lean:3:18: error(lean.unknownIdentifier): Unknown identifier `x`\n",
+        "/tmp/Bad.lean:4:18: error: Type mismatch\n  \"hi\"\nhas type\n  String\n"
+    );
+    let direct_resp = analyze(&request(direct, None, "lean /tmp/Bad.lean"));
+    assert_eq!(
+        direct_resp.diagnostics,
+        concat!(
+            "/tmp/Bad.lean:3:18: error(lean.unknownIdentifier): Unknown identifier `x`\n",
+            "/tmp/Bad.lean:4:18: error: Type mismatch\n  \"hi\"\nhas type\n  String"
+        )
+    );
+    assert_eq!(
+        direct_resp.locations,
+        vec![
+            loc("/tmp/Bad.lean", 3, Some(18)),
+            loc("/tmp/Bad.lean", 4, Some(18))
+        ]
+    );
+
+    // 3. Process crash / OOM without Lean error messages keeps failing target & exit code, drops trace and prior warnings.
+    let crash = concat!(
+        "⚠ [1/4] Built Probe.Ok (1.0s)\n",
+        "warning: Probe/Ok.lean:1:4: declaration uses `sorry`\n",
+        "✖ [2/4] Building Probe.Bad (12.3s)\n",
+        "trace: .> LEAN_PATH=/tmp/x /bin/lean Probe/Bad.lean --json\n",
+        "error: Lean exited with code 137\n",
+        "Some required targets logged failures:\n",
+        "- Probe.Bad\n",
+        "error: build failed\n"
+    );
+    let crash_resp = analyze(&request(crash, None, "lake build"));
+    assert!(crash_resp
+        .diagnostics
+        .contains("✖ [2/4] Building Probe.Bad"));
+    assert!(crash_resp
+        .diagnostics
+        .contains("error: Lean exited with code 137"));
+    assert!(!crash_resp.diagnostics.contains("LEAN_PATH="));
+    assert!(!crash_resp.diagnostics.contains("Probe/Ok.lean"));
+
+    // 4. Truncation reports `truncated: true` when exceeding `max_chars`.
+    let mut capped = request(direct, Some("lean"), "");
+    capped.max_chars = 40;
+    let capped_resp = analyze(&capped);
+    assert_eq!(capped_resp.diagnostics.chars().count(), 40);
+    assert!(capped_resp.truncated);
+
+    // 5. ANSI-colored Lake output strips escape codes before filtering and location extraction.
+    let ansi = concat!(
+        "\u{1b}[33m⚠ [1/2] Built A\u{1b}[0m\n",
+        "\u{1b}[33mwarning:\u{1b}[0m A.lean: imports `Mathlib`\n",
+        "\u{1b}[31merror:\u{1b}[0m B.lean:7:2: unknown tactic\n"
+    );
+    let ansi_resp = analyze(&request(ansi, None, "lake build"));
+    assert_eq!(ansi_resp.diagnostics, "error: B.lean:7:2: unknown tactic");
+    assert_eq!(ansi_resp.locations, vec![loc("B.lean", 7, Some(2))]);
+
+    // 6. `lake test` runtime failure drops prior build warnings and keeps test failure output.
+    let test_fail = concat!(
+        "⚠ [1/2] Built MyLib (2.0s)\n",
+        "warning: MyLib.lean: imports `Mathlib`\n",
+        "✔ [2/2] Built MyTest (1.0s)\n",
+        "Running test suite...\n",
+        "FAIL: test_add expected 4 got 5\n"
+    );
+    let test_resp = analyze(&request(test_fail, None, "lake test"));
+    assert_eq!(
+        test_resp.diagnostics,
+        "Running test suite...\nFAIL: test_add expected 4 got 5"
+    );
+
+    // 7. Pathless error under a failing target keeps the target header.
+    let pathless = concat!(
+        "✖ [2/4] Building Probe.Bad (1.2s)\n",
+        "trace: .> LEAN_PATH=/tmp/x /bin/lean Probe/Bad.lean --json\n",
+        "error: maximum recursion depth has been reached\n",
+        "error: build failed\n"
+    );
+    let pathless_resp = analyze(&request(pathless, None, "lake build"));
+    assert_eq!(
+        pathless_resp.diagnostics,
+        "✖ [2/4] Building Probe.Bad (1.2s)\nerror: maximum recursion depth has been reached"
     );
 }
