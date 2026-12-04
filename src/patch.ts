@@ -88,7 +88,11 @@ const PATCH_OP_SCHEMA = {
       additionalProperties: false,
       description: "Insert lines immediately before a symbol.",
       properties: {
-        beforeSymbol: { type: "string" as const, required: true as const },
+        beforeSymbol: {
+          type: "string" as const,
+          required: true as const,
+          description: "Exact symbol or qualifiedName from outline to insert before.",
+        },
         lines: {
           type: "array" as const,
           required: true as const,
@@ -101,7 +105,11 @@ const PATCH_OP_SCHEMA = {
       additionalProperties: false,
       description: "Insert lines immediately after a symbol.",
       properties: {
-        afterSymbol: { type: "string" as const, required: true as const },
+        afterSymbol: {
+          type: "string" as const,
+          required: true as const,
+          description: "Exact symbol or qualifiedName from outline to insert after.",
+        },
         lines: {
           type: "array" as const,
           required: true as const,
@@ -176,7 +184,8 @@ const PATCH_OP_SCHEMA = {
         find: {
           type: "string" as const,
           required: true as const,
-          description: "Exact literal text to replace.",
+          description:
+            "Short single-line unique literal anchor to replace (use symbol or from/to for multi-line spans).",
         },
         replace: {
           type: "string" as const,
@@ -211,7 +220,13 @@ export function applyPatchTool(ctx: Context): void {
             additionalProperties: false,
             properties: {
               path: { type: "string", required: true },
-              edits: { type: "array", required: true, items: PATCH_OP_SCHEMA },
+              edits: {
+                type: "array",
+                required: true,
+                description:
+                  "Non-overlapping edits for this file (merge adjacent ranges; prefer symbol or line#hash refs, and use before/after to insert without rewriting surrounding lines).",
+                items: PATCH_OP_SCHEMA,
+              },
             },
           },
         },

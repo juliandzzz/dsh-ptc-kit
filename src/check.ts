@@ -83,7 +83,7 @@ export function applyCheckTool(ctx: Context): void {
           type: "string",
           required: true,
           description:
-            'Single check command to run (e.g. "cargo test", "pnpm typecheck", "pytest").',
+            'Single check command; env prefixes supported (e.g. "CARGO_TARGET_DIR=... cargo test", "pnpm typecheck", "pytest").',
         },
         tool: {
           type: "string",
