@@ -235,8 +235,8 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       ## Tool Calls
 
       - **Closed-loop execution**: Treat each `run_code` call as a TypeScript program that completes an entire deterministic closed loop. End the turn only at the next genuine semantic decision or final answer — stay inside the same `run_code` call while the next read, `line.ref` lookup, edit, check, or failure-line lookup is already deterministic:
-        - **Read phase**: Batch independent parallel-safe calls (`glob`, `grep`, `outline`, `read`, `check`) in `Promise.all` / `Promise.allSettled` ahead of exclusive calls (`patch`, `create_file`, `move_file`, `delete_file`, `bash`) so exclusive barriers never split a read batch; attach `.catch(() => null)` on speculative paths.
-        - **Transform & write phase**: Run control flow, filtering, parsing, and `line.ref` extraction in TypeScript (zero context tokens). Combine related multi-file edits into one atomic `tools.patch` (sequenced with `create_file`/`move_file`/`delete_file` when needed). Keep each `tools.bash` call to one external program (await short ones sequentially; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`; use `tools.check` for parallel build/test/lint/typecheck; delegate heavy CSV/Parquet/JSONL/log processing to a dedicated Node/Python/DuckDB script).
+        - **Read phase**: Batch independent parallel-safe calls (`glob`, `grep`, `ast_grep`, `outline`, `read`, `check`) in `Promise.all` / `Promise.allSettled` ahead of exclusive calls (`patch`, `create_file`, `move_file`, `delete_file`, `bash`) so exclusive barriers never split a read batch; attach `.catch(() => null)` on speculative paths.
+        - **Transform & write phase**: Run control flow, filtering, parsing, and `line.ref` extraction in TypeScript (zero context tokens). Combine related multi-file edits into one atomic `tools.patch` (sequenced with `create_file`/`move_file`/`delete_file` when needed); for structural queries or multi-file syntax refactors, chain `tools.ast_grep` (filtering `m.captures` / `m.enclosing` in TypeScript) into `tools.patch` (`{ ast, rewrite, all: true }`). Keep each `tools.bash` call to one external program (await short ones sequentially; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`; use `tools.check` for parallel build/test/lint/typecheck; delegate heavy CSV/Parquet/JSONL/log processing to a dedicated Node/Python/DuckDB script).
         - **Close the loop**: When you know a target file but lack a fresh `line#hash`, call `read` → extract `line.ref` → apply `patch` in the same turn. Close every write turn on either parallel `tools.check` (plus reading the first failure location when red) or prefetching the next edit target's fresh `line#hash` via `read`/`outline` (always re-read before a second edit pass on the same file).
       - **Context boundary**: Computation inside `run_code` costs zero context tokens; `inspect(...)` is the boundary.
         - Outline unfamiliar large files (>150 lines) or resolve `grep` hits via `outline({ path, atLine })` before slicing exact spans with `read({ path, start, end })`.
@@ -341,6 +341,25 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       ]);
       inspect({ ok: typecheck.ok && tests.ok, affectedPaths: patched.affectedPaths, typecheck, tests });
       ```
+
+      #### 4. Structural codemod: `ast_grep` -> TS capture filter -> atomic `patch` -> `check`
+
+      ```typescript
+      const hits = await tools.ast_grep({ pattern: "createClient($HOST, $PORT)", path: "src", include: "*.ts" });
+      const paths = [...new Set(hits.matches.filter(m => m.captures?.PORT !== "0").map(m => m.path))];
+      if (paths.length === 0) {
+        inspect({ matched: hits.matches.length, updated: 0 });
+      } else {
+        const patched = await tools.patch({
+          files: paths.map(path => ({
+            path,
+            edits: [{ ast: "createClient($HOST, $PORT)", rewrite: "createClient({ host: $HOST, port: $PORT })", all: true }],
+          })),
+        });
+        const check = await tools.check({ command: "pnpm typecheck" });
+        inspect({ ok: check.ok, affectedPaths: patched.affectedPaths, diagnostics: check.diagnostics });
+      }
+      ```
     modelGuidance: true
     modelRules:
       - id: deepseek-ptc-discipline
@@ -349,7 +368,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
         text: |
           - Complete the full `read` → `patch` → `check` (or next-target prefetch) loop inside one `run_code` turn; do not emit single-call `run_code` turns or stop after a bare `tools.patch`.
           - Use `symbol` or `from`/`to` `line#hash` spans for multi-line edits in `tools.patch`; never paste multi-line source blocks into `find`.
-          - Run build, test, lint, and format checks via `tools.check` under `Promise.all` and use `tools.glob`/`grep`/`read` in TypeScript for file inspection; never put multiple `tools.bash` calls in `Promise.all` or chain shell pipelines (`ls`/`head`/`tail`/`find`/`&&`).
+          - Run build, test, lint, and format checks via `tools.check` under `Promise.all` and use `tools.glob`/`grep`/`ast_grep`/`read` in TypeScript for file inspection; never put multiple `tools.bash` calls in `Promise.all` or chain shell pipelines (`ls`/`head`/`tail`/`find`/`&&`).
       - id: gpt-no-redundant-sandbox-escalation
         model: '^gpt-'
         mode: any
@@ -363,7 +382,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
         model: '^gemini-'
         mode: ptc
         text: |
-          - Batch independent `tools.grep` / `tools.read` / `tools.outline` calls in one `Promise.all` ahead of exclusive writes; never emit single-query micro-turns or place `tools.patch`/`create_file`/`move_file`/`delete_file` inside the same `Promise.all` as reads.
+          - Batch independent `tools.grep` / `tools.ast_grep` / `tools.read` / `tools.outline` calls in one `Promise.all` ahead of exclusive writes; never emit single-query micro-turns or place `tools.patch`/`create_file`/`move_file`/`delete_file` inside the same `Promise.all` as reads.
           - Extract fresh `line.ref` values from a same-turn `tools.read` for multi-file patches; never transcribe older `line#hash` refs from memory across turns.
       - id: claude-ptc-discipline
         model: '^claude-'
