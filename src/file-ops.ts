@@ -9,7 +9,8 @@ import type {
   ToolExecution,
   ToolResult,
 } from "@deepseek-ai/dsh-tools";
-import { sessionCwd, splitLines } from "./kit.js";
+import type { CallEnvironment, CallFileOperations } from "./environment.js";
+import { splitLines } from "./kit.js";
 import { PATCH_DIFF_META_MAX_BYTES, computeBoundedHunkDiffs, diffsFromMeta } from "./patch-diff.js";
 import { PatchSandboxController } from "./sandbox.js";
 import type { FsEscalationArgs } from "./sandbox.js";
@@ -30,7 +31,7 @@ interface DeleteFileArgs extends FsEscalationArgs {
   path: string;
 }
 
-export function applyCreateFileTool(ctx: Context): void {
+export function applyCreateFileTool(ctx: Context, env: CallEnvironment): void {
   const sandbox = new PatchSandboxController(ctx);
   const diffsByArgs = new WeakMap<object, FileDiff[]>();
 
@@ -94,34 +95,44 @@ export function applyCreateFileTool(ctx: Context): void {
           };
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => false,
       async execute(args: CreateFileArgs, exec) {
         if (args.path.trim().length === 0) {
           throw new ToolArgsError(["path must be a non-empty string"]);
         }
         const content = normalizeCreateContent(args.content);
-        const sandboxPolicy = await sandbox.resolvePolicy("create_file", args, exec);
-        const cwd = await sessionCwd(ctx, exec);
-        const target = await ctx.fs.resolve(args.path, { cwd, signal: exec.signal });
+        const files = await env.files(exec);
+        const sandboxPolicy = await files.policy(
+          await sandbox.resolvePolicy("create_file", args, exec),
+        );
+        const target = await files.fs.resolve(args.path, files.resolveOptions);
         assertNoNul(content, target.displayPath);
         const { info, intent } = await preflightDestination(
           ctx,
+          files.fs,
           target,
           Boolean(args.overwrite),
           "create",
           exec,
         );
         const beforeText =
-          info !== undefined ? await ctx.fs.readText(target, exec.signal) : undefined;
+          info !== undefined ? await files.fs.readText(target, exec.signal) : undefined;
         const totalLines = splitLines(content).length;
         if (beforeText !== undefined && beforeText === content) {
           return {
-            path: ctx.fs.processPath(target),
+            path: files.fs.processPath(target),
             operation: "skipped" as const,
             totalLines,
           };
         }
-        const written = await ctx.fs.writeText(target, content, intent, exec.signal, sandboxPolicy);
+        const written = await files.fs.writeText(
+          target,
+          content,
+          intent,
+          exec.signal,
+          sandboxPolicy,
+        );
         ctx.emit("fs/observed", target, { kind: "present", version: written.version }, exec);
         if (beforeText !== undefined) {
           const computed = computeBoundedHunkDiffs(args.path, beforeText, content, {
@@ -130,7 +141,7 @@ export function applyCreateFileTool(ctx: Context): void {
           if (computed.diffs.length > 0) diffsByArgs.set(args, computed.diffs);
         }
         return {
-          path: ctx.fs.processPath(target),
+          path: files.fs.processPath(target),
           operation: (beforeText !== undefined ? "overwrite" : "create") as "create" | "overwrite",
           totalLines,
         };
@@ -153,7 +164,7 @@ export function applyCreateFileTool(ctx: Context): void {
   );
 }
 
-export function applyMoveFileTool(ctx: Context): void {
+export function applyMoveFileTool(ctx: Context, env: CallEnvironment): void {
   const sandbox = new PatchSandboxController(ctx);
 
   ctx.tools.register(
@@ -186,6 +197,7 @@ export function applyMoveFileTool(ctx: Context): void {
           return [{ type: "text", text: `${v.from} -> ${v.to}: moved${suffix}` }];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => false,
       async execute(args: MoveFileArgs, exec) {
         if (args.from.trim().length === 0) {
@@ -194,25 +206,28 @@ export function applyMoveFileTool(ctx: Context): void {
         if (args.to.trim().length === 0) {
           throw new ToolArgsError(["to must be a non-empty string"]);
         }
-        const sandboxPolicy = await sandbox.resolvePolicy("move_file", args, exec);
-        const cwd = await sessionCwd(ctx, exec);
+        const files = await env.files(exec);
+        const sandboxPolicy = await files.policy(
+          await sandbox.resolvePolicy("move_file", args, exec),
+        );
         const [srcTarget, dstTarget] = await Promise.all([
-          ctx.fs.resolve(args.from, { cwd, signal: exec.signal }),
-          ctx.fs.resolve(args.to, { cwd, signal: exec.signal }),
+          files.fs.resolve(args.from, files.resolveOptions),
+          files.fs.resolve(args.to, files.resolveOptions),
         ]);
         if (srcTarget.targetKey === dstTarget.targetKey) {
           throw new FsError(`cannot move "${srcTarget.displayPath}" to itself`, "FS_SAME_TARGET");
         }
-        await rejectSymlinkSource(ctx, args.from, srcTarget.displayPath, "move", cwd, exec);
-        const sourceVersion = await preflightExistingSource(ctx, srcTarget, "move", exec);
+        await rejectSymlinkSource(files.fs, args.from, srcTarget.displayPath, "move", files, exec);
+        const sourceVersion = await preflightExistingSource(ctx, files.fs, srcTarget, "move", exec);
         const destCheck = await preflightDestination(
           ctx,
+          files.fs,
           dstTarget,
           Boolean(args.overwrite),
           "move",
           exec,
         );
-        const moved = await ctx.fs.moveFile(
+        const moved = await files.fs.moveFile(
           srcTarget,
           dstTarget,
           {
@@ -236,8 +251,8 @@ export function applyMoveFileTool(ctx: Context): void {
         }
         ctx.emit("fs/observed", srcTarget, { kind: "absent" }, exec);
         return {
-          from: ctx.fs.processPath(srcTarget),
-          to: ctx.fs.processPath(dstTarget),
+          from: files.fs.processPath(srcTarget),
+          to: files.fs.processPath(dstTarget),
           overwritten: destCheck.info !== undefined,
         };
       },
@@ -253,7 +268,7 @@ export function applyMoveFileTool(ctx: Context): void {
   );
 }
 
-export function applyDeleteFileTool(ctx: Context): void {
+export function applyDeleteFileTool(ctx: Context, env: CallEnvironment): void {
   const sandbox = new PatchSandboxController(ctx);
 
   ctx.tools.register(
@@ -278,17 +293,20 @@ export function applyDeleteFileTool(ctx: Context): void {
           return [{ type: "text", text: `${v.path}: deleted (${v.removedLines}L)` }];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => false,
       async execute(args: DeleteFileArgs, exec) {
         if (args.path.trim().length === 0) {
           throw new ToolArgsError(["path must be a non-empty string"]);
         }
-        const sandboxPolicy = await sandbox.resolvePolicy("delete_file", args, exec);
-        const cwd = await sessionCwd(ctx, exec);
-        const target = await ctx.fs.resolve(args.path, { cwd, signal: exec.signal });
-        await rejectSymlinkSource(ctx, args.path, target.displayPath, "delete", cwd, exec);
-        const deleteVersion = await preflightExistingSource(ctx, target, "delete", exec);
-        const deleted = await ctx.fs.deleteFile(
+        const files = await env.files(exec);
+        const sandboxPolicy = await files.policy(
+          await sandbox.resolvePolicy("delete_file", args, exec),
+        );
+        const target = await files.fs.resolve(args.path, files.resolveOptions);
+        await rejectSymlinkSource(files.fs, args.path, target.displayPath, "delete", files, exec);
+        const deleteVersion = await preflightExistingSource(ctx, files.fs, target, "delete", exec);
+        const deleted = await files.fs.deleteFile(
           target,
           { version: deleteVersion },
           exec.signal,
@@ -297,7 +315,7 @@ export function applyDeleteFileTool(ctx: Context): void {
         ctx.emit("fs/observed", target, { kind: "absent" }, exec);
         const removedLines = deleted.before !== null ? splitLines(deleted.before).length : 0;
         return {
-          path: ctx.fs.processPath(target),
+          path: files.fs.processPath(target),
           removedLines,
         };
       },
@@ -331,14 +349,18 @@ function assertNoNul(text: string, displayPath: string): void {
 }
 
 async function rejectSymlinkSource(
-  ctx: Context,
+  fs: CallFileOperations,
   rawPath: string,
   displayPath: string,
   verb: "delete" | "move",
-  cwd: string,
+  files: { readonly cwd: string | undefined },
   exec: ToolExecution,
 ): Promise<void> {
-  const linfo = await ctx.fs.lstat(rawPath, { cwd }, exec.signal);
+  const linfo = await fs.lstat(
+    rawPath,
+    files.cwd === undefined ? {} : { cwd: files.cwd },
+    exec.signal,
+  );
   if (linfo?.type === "symlink") {
     throw new FsError(
       `cannot ${verb} "${displayPath}": path is a symbolic link — operate on its target path instead`,
@@ -349,11 +371,12 @@ async function rejectSymlinkSource(
 
 async function preflightExistingSource(
   ctx: Context,
+  fs: CallFileOperations,
   target: FsTarget,
   kind: "delete" | "move",
   exec: ToolExecution,
 ): Promise<FsVersion> {
-  const info = await ctx.fs.stat(target, exec.signal);
+  const info = await fs.stat(target, exec.signal);
   if (info === undefined) {
     ctx.emit("fs/observed", target, { kind: "absent" }, exec);
     throw new FsError(`cannot ${kind} "${target.displayPath}": file not found`, "FS_NOT_FOUND");
@@ -377,12 +400,13 @@ async function preflightExistingSource(
 
 async function preflightDestination(
   ctx: Context,
+  fs: CallFileOperations,
   destTarget: FsTarget,
   overwrite: boolean,
   verb: "create" | "move",
   exec: ToolExecution,
 ): Promise<{ info: FsInfo | undefined; intent: FsWriteIntent }> {
-  const info = await ctx.fs.stat(destTarget, exec.signal);
+  const info = await fs.stat(destTarget, exec.signal);
   if (info !== undefined && info.type !== "file") {
     throw new FsError(
       `cannot ${verb} "${destTarget.displayPath}": not a regular file`,

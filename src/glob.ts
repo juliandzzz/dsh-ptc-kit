@@ -1,7 +1,9 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
+import type { CallEnvironment } from "./environment.js";
 import { assertHostSearch, expandTilde, runKit, sessionCwd } from "./kit.js";
+import { remoteGlob } from "./remote-search.js";
 
 interface KitGlobResponse {
   ok: boolean;
@@ -21,7 +23,7 @@ interface GlobArgs {
   maxResults?: number;
 }
 
-export function applyGlobTool(ctx: Context, defaultMaxResults: number): void {
+export function applyGlobTool(ctx: Context, env: CallEnvironment, defaultMaxResults: number): void {
   ctx.tools.register(
     defineTool({
       name: "glob",
@@ -73,6 +75,7 @@ export function applyGlobTool(ctx: Context, defaultMaxResults: number): void {
           return [{ type: "text", text: `${header}\n${v.paths.join("\n")}` }];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => true,
       async execute(args: GlobArgs, exec) {
         if (args.pattern.trim().length === 0) {
@@ -85,7 +88,6 @@ export function applyGlobTool(ctx: Context, defaultMaxResults: number): void {
         if (!Number.isSafeInteger(maxResults) || maxResults < 0) {
           throw new ToolArgsError(["maxResults must be a non-negative integer"]);
         }
-        const cwd = await sessionCwd(ctx, exec);
         const req = {
           pattern: args.pattern,
           ...(args.path !== undefined ? { path: expandTilde(args.path) } : {}),
@@ -93,6 +95,10 @@ export function applyGlobTool(ctx: Context, defaultMaxResults: number): void {
           followLinks: args.followLinks ?? false,
           maxResults,
         };
+        if (exec.environment !== undefined) {
+          return remoteGlob(env, exec, exec.environment, req);
+        }
+        const cwd = await sessionCwd(ctx, exec);
         assertHostSearch(ctx, cwd, req.path);
         const resp = await runKit<KitGlobResponse>("glob", req, {
           cwd,

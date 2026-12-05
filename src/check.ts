@@ -1,10 +1,16 @@
 import { isAbsolute, resolve } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
-import type { TerminalCallView } from "@deepseek-ai/dsh-tools";
+import type {
+  TerminalCallView,
+  ToolEnvironmentTarget,
+  ToolExecution,
+} from "@deepseek-ai/dsh-tools";
+import type { SandboxExecutionPolicy } from "@deepseek-ai/dsh-sandbox";
 import type {} from "@deepseek-ai/dsh-shell";
 import type {} from "@deepseek-ai/dsh-shell-env";
 import type {} from "@deepseek-ai/dsh-sandbox-policy";
+import type { CallEnvironment } from "./environment.js";
 import { expandTilde, runKit, sessionCwd } from "./kit.js";
 
 interface DiagLocation {
@@ -72,7 +78,53 @@ function sliceCustomPattern(
   return { diagnostics: raw, truncated: false };
 }
 
-export function applyCheckTool(ctx: Context): void {
+/** The command outcome fields `check` reads, from the local shell or an environment. */
+interface CommandOutcome {
+  exitCode: number | null;
+  signal?: string | null;
+  timedOut?: boolean;
+  aborted?: boolean;
+  stdout: { text: string; truncated?: boolean };
+  stderr: { text: string; truncated?: boolean };
+}
+
+/**
+ * Run a check command with `bash -c` in the environment the call targets. The environment returns output only after
+ * the command exits, so a timed-out or cancelled run reports no output.
+ */
+async function runRemote(
+  env: CallEnvironment,
+  exec: ToolExecution,
+  target: ToolEnvironmentTarget,
+  args: CheckArgs,
+  timeoutMs: number,
+  policy: SandboxExecutionPolicy | undefined,
+): Promise<CommandOutcome> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([exec.signal, timeout]);
+  try {
+    const result = await env.exec(
+      exec,
+      target,
+      { argv: ["/usr/bin/env", "bash", "-c", args.command], ripgrep: false, workdir: args.workdir },
+      { signal, policy },
+    );
+    return {
+      exitCode: result.exitCode,
+      signal: result.signal,
+      stdout: { text: result.stdout, truncated: result.stdoutTruncated },
+      stderr: { text: result.stderr, truncated: result.stderrTruncated },
+    };
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    const none = { text: "", truncated: true };
+    return exec.signal.aborted
+      ? { exitCode: null, aborted: true, stdout: none, stderr: none }
+      : { exitCode: null, timedOut: true, stdout: none, stderr: none };
+  }
+}
+
+export function applyCheckTool(ctx: Context, env: CallEnvironment): void {
   ctx.tools.register(
     defineTool({
       name: "check",
@@ -95,7 +147,7 @@ export function applyCheckTool(ctx: Context): void {
         workdir: {
           type: "string",
           description:
-            "Working directory override (relative paths resolve against the session working directory).",
+            "Working directory override (relative paths resolve against the session working directory, or the target environment's directory).",
         },
         pattern: {
           type: "string",
@@ -154,6 +206,7 @@ export function applyCheckTool(ctx: Context): void {
           return [{ type: "text", text: `${header}\n${v.diagnostics ?? ""}${locs}` }];
         },
       },
+      environment: "bound",
       // Independent checks are safe to overlap in Promise.all and parallel tool batches.
       isConcurrencySafe: () => true,
       async execute(args: CheckArgs, exec) {
@@ -178,32 +231,39 @@ export function applyCheckTool(ctx: Context): void {
           }
         }
 
-        const baseCwd = await sessionCwd(ctx, exec);
-        const workdir =
-          args.workdir === undefined
-            ? baseCwd
-            : (() => {
-                const expanded = expandTilde(args.workdir);
-                return isAbsolute(expanded) ? expanded : resolve(baseCwd, expanded);
-              })();
-        const dshEnv = ctx.get("shellEnv")?.collect(exec);
         const sandboxPolicy =
           ctx.shell.sandboxMode !== undefined
             ? ctx.get("sandboxPolicy")?.resolve(exec.agent ? { session: exec.agent.session } : {})
             : undefined;
-
         const t0 = Date.now();
-        const spec = ctx.shell.resolve({
-          command: args.command,
-          workdir,
-          timeoutMs,
-          onExpiry: "kill",
-          signal: exec.signal,
-          ...(dshEnv !== undefined ? { dshEnv } : {}),
-          ...(sandboxPolicy !== undefined ? { sandboxPolicy } : {}),
-        });
-        const execution = await ctx.shell.execute(spec);
-        const res = await execution.result();
+        let res: CommandOutcome;
+        let diagCwd: string;
+        if (exec.environment !== undefined) {
+          res = await runRemote(env, exec, exec.environment, args, timeoutMs, sandboxPolicy);
+          diagCwd = process.cwd();
+        } else {
+          const baseCwd = await sessionCwd(ctx, exec);
+          const workdir =
+            args.workdir === undefined
+              ? baseCwd
+              : (() => {
+                  const expanded = expandTilde(args.workdir);
+                  return isAbsolute(expanded) ? expanded : resolve(baseCwd, expanded);
+                })();
+          const dshEnv = ctx.get("shellEnv")?.collect(exec);
+          const spec = ctx.shell.resolve({
+            command: args.command,
+            workdir,
+            timeoutMs,
+            onExpiry: "kill",
+            signal: exec.signal,
+            ...(dshEnv !== undefined ? { dshEnv } : {}),
+            ...(sandboxPolicy !== undefined ? { sandboxPolicy } : {}),
+          });
+          const execution = await ctx.shell.execute(spec);
+          res = await execution.result();
+          diagCwd = workdir;
+        }
         const durationMs = Date.now() - t0;
 
         if (!res.timedOut && !res.aborted && res.exitCode === 0) {
@@ -224,7 +284,7 @@ export function applyCheckTool(ctx: Context): void {
             skip_diagnostics: customRe !== undefined,
           };
           const diagResp = await runKit<KitDiagResponse>("diag", req, {
-            cwd: workdir,
+            cwd: diagCwd,
             signal: exec.signal,
             caller: "check",
           });

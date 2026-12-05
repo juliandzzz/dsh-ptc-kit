@@ -2,7 +2,8 @@ import type { Context } from "@deepseek-ai/cordis";
 import { FsError } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { hostPath, runKit, sessionCwd } from "./kit.js";
+import type { CallEnvironment } from "./environment.js";
+import { hostPath, runKit } from "./kit.js";
 
 interface RawOutlineItem {
   kind: string;
@@ -109,7 +110,7 @@ function formatOutline(
   ].join("\n");
 }
 
-export function applyOutlineTool(ctx: Context): void {
+export function applyOutlineTool(ctx: Context, env: CallEnvironment): void {
   ctx.tools.register(
     defineTool({
       name: "outline",
@@ -152,6 +153,7 @@ export function applyOutlineTool(ctx: Context): void {
           return [{ type: "text", text: v.formatted }];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => true,
       async execute(args: OutlineArgs, exec) {
         if (args.path.trim().length === 0) {
@@ -163,9 +165,9 @@ export function applyOutlineTool(ctx: Context): void {
         if (args.atLine !== undefined && (!Number.isSafeInteger(args.atLine) || args.atLine < 1)) {
           throw new ToolArgsError(["atLine must be a positive integer"]);
         }
-        const cwd = await sessionCwd(ctx, exec);
-        const target = await ctx.fs.resolve(args.path, { cwd, signal: exec.signal });
-        const info = await ctx.fs.stat(target, exec.signal);
+        const files = await env.files(exec);
+        const target = await files.fs.resolve(args.path, files.resolveOptions);
+        const info = await files.fs.stat(target, exec.signal);
         if (info === undefined) {
           ctx.emit("fs/observed", target, { kind: "absent" }, exec);
           throw new FsError(`cannot outline "${target.displayPath}": not found`, "FS_NOT_FOUND");
@@ -176,10 +178,10 @@ export function applyOutlineTool(ctx: Context): void {
             "FS_NOT_REGULAR_FILE",
           );
         }
-        const processPath = hostPath(ctx, ctx.fs.processPath(target));
+        const processPath = files.local ? hostPath(ctx, files.fs.processPath(target)) : undefined;
         const source =
           processPath === undefined
-            ? { path: target.displayPath, text: await ctx.fs.readText(target, exec.signal) }
+            ? { path: target.displayPath, text: await files.fs.readText(target, exec.signal) }
             : { path: processPath };
         const req = {
           ...source,
@@ -188,7 +190,7 @@ export function applyOutlineTool(ctx: Context): void {
           fields: args.fields ?? false,
         };
         const parsed = await runKit<RawOutlineResponse>("outline", req, {
-          cwd,
+          cwd: files.nativeCwd,
           signal: exec.signal,
           caller: "outline",
         });

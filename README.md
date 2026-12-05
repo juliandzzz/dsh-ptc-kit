@@ -131,6 +131,15 @@ inspect({
 
 Supported `check` diagnostic parsers: `cargo`, `tsc`, `python`, `go`, `node`, `lean`, `cc`, `typst`, `latex`, `dotnet`, `jvm`, `cmake`, `terraform`, `ocaml`, `coq`, `isabelle`, `tla`, `smtlib2`, and `generic` (plus custom regex via `pattern`).
 
+### Execution environments
+
+Every tool except `ast_grep` declares `environment: "bound"`, so a call bound to a remote execution environment (`exec.environment`, provided by the experimental `@deepseek-ai/dsh-environment` service) runs on that machine. `ast_grep` declares no environment, so DSH refuses it for such calls (`ENVIRONMENT_UNSUPPORTED`).
+
+- `read`, `outline`, `patch`, `create_file`, `move_file`, and `delete_file` read and write through `@deepseek-ai/dsh-fs-env`. The native engine works on the text this host receives, and mutations carry the call's sandbox policy remapped to the target's directory.
+- `glob` and `grep` run the environment's own ripgrep (`env.ripgrep`, installed by its provider) and return the same fields as the native search. Paths are shown relative to the target directory. A search whose output exceeds one environment message fails and asks for a narrower query.
+- `check` runs `bash -c` in the environment with the call's sandbox policy. It does not apply DSH shell environment variables. Output arrives only after the command exits, so a timed-out or cancelled run reports no output. Diagnostics are parsed on this host.
+- Escalation prompts for denied writes do not name the target environment.
+
 ## Quick Start
 
 ### Prerequisites
