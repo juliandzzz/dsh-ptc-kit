@@ -2,13 +2,15 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use napi::ScopedTask;
 use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Status, ToNapiValue, Unknown};
+use napi::ScopedTask;
 use napi_derive::napi;
-use ptc_kit::{cancel, diag, fs_ops, lang::Language, model::OutlineOptions, patch, search};
+use ptc_kit::{
+    ast_grep, cancel, diag, fs_ops, lang::Language, model::OutlineOptions, patch, search,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -94,6 +96,7 @@ enum Request {
     Read(ReadRequest),
     Glob(search::GlobRequest),
     Grep(search::GrepRequest),
+    AstGrep(ast_grep::AstGrepRequest),
     Outline(OutlineRequest),
     StagePatch(patch::StageRequest),
     Diag(diag::DiagRequest),
@@ -118,6 +121,10 @@ impl Request {
             Self::Grep(req) => {
                 require_absolute(cwd)?;
                 response(search::grep_lines_at(&req, Some(cwd)))
+            }
+            Self::AstGrep(req) => {
+                require_absolute(cwd)?;
+                response(ast_grep::ast_grep_at(&req, Some(cwd)))
             }
             Self::Outline(req) => {
                 let opts = OutlineOptions {

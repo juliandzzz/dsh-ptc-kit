@@ -354,7 +354,7 @@ fn toml_real_cargo_manifest_outline_and_symbol() {
     assert_eq!(dependencies.end, tree_sitter.end);
     assert!(dependencies.start < dependencies.end);
 
-    assert_eq!(tree_sitter.signature, r#"tree-sitter = "0.26""#);
+    assert_eq!(tree_sitter.signature, r#"tree-sitter = "0.27""#);
 }
 
 #[test]

@@ -48,6 +48,18 @@ pub enum EditOpSpec {
         #[serde(rename = "in", default)]
         in_symbol: Option<String>,
     },
+    Ast {
+        ast: String,
+        rewrite: String,
+        #[serde(default)]
+        all: bool,
+        #[serde(rename = "in", default)]
+        in_symbol: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        strictness: Option<String>,
+    },
     Symbol {
         symbol: String,
         lines: Vec<String>,
@@ -201,7 +213,11 @@ fn stage_file(spec: &FileStageSpec) -> Result<FileStageSummary, String> {
         Some(text) => {
             let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let trailing = text.ends_with('\n');
-            (split_lines(text).into_iter().map(str::to_string).collect(), eol, trailing)
+            (
+                split_lines(text).into_iter().map(str::to_string).collect(),
+                eol,
+                trailing,
+            )
         }
         None => {
             let disk_path = spec.disk_path.as_deref().unwrap_or(&spec.path);
@@ -214,7 +230,11 @@ fn stage_file(spec: &FileStageSpec) -> Result<FileStageSummary, String> {
                 })?;
             let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let trailing = text.ends_with('\n');
-            (split_lines(&text).into_iter().map(str::to_string).collect(), eol, trailing)
+            (
+                split_lines(&text).into_iter().map(str::to_string).collect(),
+                eol,
+                trailing,
+            )
         }
     };
     let total_lines = original.len();
@@ -370,6 +390,14 @@ enum ParsedOp {
         all: bool,
         in_symbol: Option<String>,
     },
+    Ast {
+        ast: String,
+        rewrite: String,
+        all: bool,
+        in_symbol: Option<String>,
+        selector: Option<String>,
+        strictness: Option<String>,
+    },
     Symbol {
         symbol: String,
         lines: Vec<String>,
@@ -445,6 +473,34 @@ fn parse_op(spec: &EditOpSpec, label: &str) -> Result<ParsedOp, String> {
                 replace: replace.replace("\r\n", "\n"),
                 all: *all,
                 in_symbol,
+            })
+        }
+        EditOpSpec::Ast {
+            ast,
+            rewrite,
+            all,
+            in_symbol,
+            selector,
+            strictness,
+        } => {
+            if ast.trim().is_empty() {
+                return Err(format!("{label}.ast must be a non-empty string"));
+            }
+            let in_symbol = match in_symbol {
+                Some(symbol) => Some(parse_symbol_query(symbol, &format!("{label}.in"))?),
+                None => None,
+            };
+            if let Some(strict) = strictness.as_deref() {
+                crate::ast_grep::parse_strictness(Some(strict))
+                    .map_err(|msg| format!("{label}.strictness: {msg}"))?;
+            }
+            Ok(ParsedOp::Ast {
+                ast: ast.replace("\r\n", "\n"),
+                rewrite: rewrite.replace("\r\n", "\n"),
+                all: *all,
+                in_symbol,
+                selector: selector.clone(),
+                strictness: strictness.clone(),
             })
         }
         EditOpSpec::Symbol { symbol, lines } => Ok(ParsedOp::Symbol {
@@ -550,7 +606,10 @@ fn resolve_all_on_lines(
     let needs_text_index = parsed.iter().any(|op| {
         matches!(
             op,
-            ParsedOp::Find { .. } | ParsedOp::Symbol { .. } | ParsedOp::SymbolInsert { .. }
+            ParsedOp::Find { .. }
+                | ParsedOp::Ast { .. }
+                | ParsedOp::Symbol { .. }
+                | ParsedOp::SymbolInsert { .. }
         )
     });
     let (full_text, line_starts) = if needs_text_index {
@@ -785,6 +844,29 @@ fn resolve_one(
             };
             resolve_find(context, find, replace, *all, scope.as_ref(), label)
         }
+        ParsedOp::Ast {
+            ast,
+            rewrite,
+            all,
+            in_symbol,
+            selector,
+            strictness,
+        } => {
+            let scope = match in_symbol {
+                Some(symbol) => Some(resolve_find_scope(context, symbol, label)?),
+                None => None,
+            };
+            resolve_ast(
+                context,
+                ast,
+                rewrite,
+                *all,
+                scope.as_ref(),
+                selector.as_deref(),
+                strictness.as_deref(),
+                label,
+            )
+        }
         ParsedOp::Symbol { symbol, lines } => {
             let outline = context
                 .file_outline()
@@ -923,7 +1005,12 @@ fn symbol_not_found_message(outline: &FileOutline, query: &str, label: &str, pat
     } else {
         candidates
             .iter()
-            .map(|item| format!("  - {} @ {}-{}", item.qualified_name, item.start_ref, item.end_ref))
+            .map(|item| {
+                format!(
+                    "  - {} @ {}-{}",
+                    item.qualified_name, item.start_ref, item.end_ref
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -964,13 +1051,17 @@ fn symbol_similarity(item: &OutlineItem, query: &str) -> i32 {
         .iter()
         .filter(|token| name_tokens.iter().any(|candidate| candidate == *token))
         .count();
-    if shared == 0 { 0 } else { 40 + 10 * shared as i32 }
+    if shared == 0 {
+        0
+    } else {
+        40 + 10 * shared as i32
+    }
 }
 
-struct FindGroup {
+struct ByteGroup {
     start_line: usize,
     end_line: usize,
-    hits: Vec<(usize, usize)>,
+    hits: Vec<(usize, usize, String)>,
 }
 
 fn resolve_find(
@@ -1052,23 +1143,117 @@ fn resolve_find(
             previews.join("\n")
         ));
     }
+    let replacements: Vec<(usize, usize, String)> = matches
+        .into_iter()
+        .map(|(start, end)| (start, end, replace.to_string()))
+        .collect();
+    Ok(byte_replacements_to_ops(context, &replacements))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_ast(
+    context: &ResolveContext<'_>,
+    ast: &str,
+    rewrite: &str,
+    all: bool,
+    scope: Option<&FindScope>,
+    selector: Option<&str>,
+    strictness: Option<&str>,
+    label: &str,
+) -> Result<Vec<ResolvedOp>, String> {
+    let scope_bytes = scope.map(|s| (s.byte_start, s.byte_end));
+    let hits = crate::ast_grep::collect_file_rewrites(
+        context.file_path,
+        context.full_text,
+        ast,
+        rewrite,
+        selector,
+        strictness,
+        scope_bytes,
+    )
+    .map_err(|msg| format!("{label}: {msg}"))?;
+    if hits.is_empty() {
+        let snippet = if ast.chars().count() > MAX_FIND_SNIPPET_CHARS {
+            format!("{}...", truncate_chars(ast, MAX_FIND_SNIPPET_CHARS))
+        } else {
+            ast.to_string()
+        };
+        let message = match scope {
+            Some(scope) => format!(
+                "{label}: AST pattern not found inside symbol \"{}\" ({}:{}-{}): {}",
+                scope.symbol,
+                context.file_path,
+                scope.start_line,
+                scope.end_line,
+                json_string(&snippet)
+            ),
+            None => format!(
+                "{label}: AST pattern not found in {}: {}",
+                context.file_path,
+                json_string(&snippet)
+            ),
+        };
+        return Err(message);
+    }
+    if !all && hits.len() > 1 {
+        let mut previews = Vec::new();
+        let mut seen_lines = std::collections::HashSet::new();
+        for (start, _, _) in &hits {
+            let line_index = find_line_index(context.line_starts, *start);
+            if !seen_lines.insert(line_index) {
+                continue;
+            }
+            previews.push(format_preview_line(
+                line_index + 1,
+                &context.original[line_index],
+            ));
+            if previews.len() >= MAX_FIND_MATCH_PREVIEW {
+                break;
+            }
+        }
+        let extra = if seen_lines.len() < hits.len() {
+            format!("\n... ({} total matches)", hits.len())
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "{label}: AST pattern matched {} times in {} (expected unique match; narrow 'ast', pass all: true, or scope with 'in'):\n{}{extra}",
+            hits.len(),
+            context.file_path,
+            previews.join("\n")
+        ));
+    }
+    Ok(byte_replacements_to_ops(context, &hits))
+}
+
+fn byte_replacements_to_ops(
+    context: &ResolveContext<'_>,
+    hits: &[(usize, usize, String)],
+) -> Vec<ResolvedOp> {
+    let full_text = context.full_text;
+    let line_starts = context.line_starts;
+    let original = context.original;
     let total = original.len();
-    let mut groups: Vec<FindGroup> = Vec::new();
-    for (start, end) in &matches {
+    let mut groups: Vec<ByteGroup> = Vec::new();
+    for (start, end, replacement) in hits {
         let start_line = find_line_index(line_starts, *start);
-        let mut end_line = find_line_index(line_starts, end - 1);
-        if full_text.as_bytes()[end - 1] == b'\n' && end_line + 1 < total {
+        let mut end_line = if *end > *start {
+            find_line_index(line_starts, *end - 1)
+        } else {
+            start_line
+        };
+        if *end > *start && full_text.as_bytes()[*end - 1] == b'\n' && end_line + 1 < total {
             end_line += 1;
         }
         match groups.last_mut() {
             Some(last) if start_line <= last.end_line => {
                 last.end_line = last.end_line.max(end_line);
-                last.hits.push((*start, *end));
+                last.hits.push((*start, *end, replacement.clone()));
             }
-            _ => groups.push(FindGroup {
+            _ => groups.push(ByteGroup {
                 start_line,
                 end_line,
-                hits: vec![(*start, *end)],
+                hits: vec![(*start, *end, replacement.clone())],
             }),
         }
     }
@@ -1081,9 +1266,9 @@ fn resolve_find(
         let slice_end = line_starts[group.end_line] + original[group.end_line].len();
         let mut updated = String::new();
         let mut cursor = slice_start;
-        for (hit_start, hit_end) in &group.hits {
+        for (hit_start, hit_end, replacement) in &group.hits {
             updated.push_str(&full_text[cursor..*hit_start]);
-            updated.push_str(replace);
+            updated.push_str(replacement);
             cursor = *hit_end;
         }
         updated.push_str(&full_text[cursor..slice_end]);
@@ -1129,7 +1314,7 @@ fn resolve_find(
             old_range,
         });
     }
-    Ok(ops)
+    ops
 }
 
 /// Best-effort hashed preview of the line closest to a missed `find`.
@@ -1146,10 +1331,17 @@ fn closest_line_preview(
         return None;
     }
     let (_, best) = (window_start..window_end)
-        .map(|index| (line_similarity(&original[index], probe, &probe_tokens), index))
+        .map(|index| {
+            (
+                line_similarity(&original[index], probe, &probe_tokens),
+                index,
+            )
+        })
         .filter(|(score, _)| *score >= CLOSEST_SCORE_THRESHOLD)
         .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))?;
-    let first = best.saturating_sub(CLOSEST_CONTEXT_BEFORE).max(window_start);
+    let first = best
+        .saturating_sub(CLOSEST_CONTEXT_BEFORE)
+        .max(window_start);
     let last = (best + CLOSEST_CONTEXT_AFTER)
         .min(window_end - 1)
         .min(first + MAX_CLOSEST_PREVIEW_LINES - 1);
@@ -1184,8 +1376,7 @@ fn line_similarity(line: &str, probe: &str, probe_tokens: &[String]) -> i32 {
         return 100;
     }
     if probe.chars().count() >= 4
-        && (trimmed.contains(probe)
-            || (trimmed.chars().count() >= 4 && probe.contains(trimmed)))
+        && (trimmed.contains(probe) || (trimmed.chars().count() >= 4 && probe.contains(trimmed)))
     {
         return 70;
     }
@@ -1568,4 +1759,3 @@ fn parse_ref(value: &str, label: &str) -> Result<ParsedRef, String> {
         raw: value.to_string(),
     })
 }
-

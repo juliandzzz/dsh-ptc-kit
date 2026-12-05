@@ -239,8 +239,9 @@ describe("dsh-ptc-kit plugin", () => {
     }
   });
 
-  it("registers all 9 tools with expected concurrency safety flags", () => {
+  it("registers all 10 tools with expected concurrency safety flags", () => {
     expect([...h.tools.keys()].sort()).toEqual([
+      "ast_grep",
       "check",
       "create_file",
       "delete_file",
@@ -255,10 +256,11 @@ describe("dsh-ptc-kit plugin", () => {
       read: { path: "a.ts" },
       glob: { pattern: "*.ts" },
       grep: { pattern: "foo" },
+      ast_grep: { pattern: "foo($X)" },
       outline: { path: "a.ts" },
       check: { command: "true" },
     };
-    for (const name of ["read", "glob", "grep", "outline", "check"]) {
+    for (const name of ["read", "glob", "grep", "ast_grep", "outline", "check"]) {
       const tool = h.tools.get(name)!;
       expect(tool.isConcurrencySafe?.(sampleArgs[name])).toBe(true);
     }
@@ -633,6 +635,101 @@ describe("dsh-ptc-kit plugin", () => {
       { path: "Spike/MisrAndSsc.lean", line: 11, col: 4 },
       { path: "Spike/MisrAndSsc.lean", line: 66, col: 48 },
     ]);
+  });
+
+  it("ast_grep finds structural matches with captures and patch rewrites them atomically", async () => {
+    writeFileSync(
+      join(h.dir, "client.ts"),
+      [
+        "// createClient(comment, ignored)",
+        "export function init() {",
+        "  const a = createClient(hostA, 8080);",
+        "  const b = createClient(",
+        "    hostB,",
+        "    9090,",
+        "  );",
+        "  return [a, b];",
+        "}",
+        "export function other() {",
+        "  return createClient(hostC, 443);",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const found = await h.call<{
+      matches: Array<{
+        path: string;
+        language: string;
+        startLine: number;
+        endLine: number;
+        startRef: string;
+        endRef: string;
+        text: string;
+        captures?: Record<string, string>;
+        enclosing?: string;
+      }>;
+      truncated: boolean;
+      formatted: string;
+    }>("ast_grep", {
+      pattern: "createClient($HOST, $PORT)",
+      include: "*.ts",
+    });
+    expect(found.truncated).toBe(false);
+    expect(found.matches).toHaveLength(3);
+    expect(found.matches[0]).toMatchObject({
+      path: "client.ts",
+      language: "ts",
+      startLine: 3,
+      endLine: 3,
+      captures: { HOST: "hostA", PORT: "8080" },
+      enclosing: "init",
+    });
+    expect(found.matches[1]).toMatchObject({
+      startLine: 4,
+      endLine: 7,
+      captures: { HOST: "hostB", PORT: "9090" },
+      enclosing: "init",
+    });
+
+    // Scoped AST rewrite via patch updates only `other`, then `all: true` updates remaining sites.
+    const scoped = await h.call<{ ok: boolean; affectedPaths: string[] }>("patch", {
+      files: [
+        {
+          path: "client.ts",
+          edits: [
+            {
+              in: "other",
+              ast: "createClient($HOST, $PORT)",
+              rewrite: "createClient({ host: $HOST, port: $PORT })",
+            },
+          ],
+        },
+      ],
+    });
+    expect(scoped.ok).toBe(true);
+    const afterScoped = readFileSync(join(h.dir, "client.ts"), "utf8");
+    expect(afterScoped).toContain("return createClient({ host: hostC, port: 443 });");
+    expect(afterScoped).toContain("const a = createClient(hostA, 8080);");
+
+    const allPatched = await h.call<{ ok: boolean; files: Array<{ applied: number }> }>("patch", {
+      files: [
+        {
+          path: "client.ts",
+          edits: [
+            {
+              ast: "createClient($HOST, $PORT)",
+              rewrite: "createClient({ host: $HOST, port: $PORT })",
+              all: true,
+            },
+          ],
+        },
+      ],
+    });
+    expect(allPatched.ok).toBe(true);
+    const afterAll = readFileSync(join(h.dir, "client.ts"), "utf8");
+    expect(afterAll).toContain("// createClient(comment, ignored)");
+    expect(afterAll).toContain("const a = createClient({ host: hostA, port: 8080 });");
+    expect(afterAll).toContain("const b = createClient({ host: hostB, port: 9090 });");
   });
 });
 

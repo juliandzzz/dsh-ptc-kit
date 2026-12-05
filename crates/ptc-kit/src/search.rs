@@ -24,7 +24,7 @@ use crate::hash::line_hash;
 
 const DEFAULT_MAX_GLOB_RESULTS: usize = 2000;
 const DEFAULT_MAX_GREP_MATCHES: usize = 500;
-const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const VCS_DIRS: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 const MAX_WALK_THREADS: usize = 12;
 
@@ -40,7 +40,7 @@ fn default_max_file_bytes() -> u64 {
     DEFAULT_MAX_FILE_BYTES
 }
 
-fn walk_threads() -> usize {
+pub(crate) fn walk_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().min(MAX_WALK_THREADS))
         .unwrap_or(4)
@@ -122,7 +122,7 @@ pub struct GrepResponse {
 /// Build a glob matcher relative to the search root.
 /// - Patterns without `/` match the basename at any depth (`pat` and `**/pat`).
 /// - Patterns with `/` match the path relative to the search root directly.
-fn compile_relative_glob(raw: &str) -> Result<GlobSet, String> {
+pub(crate) fn compile_relative_glob(raw: &str) -> Result<GlobSet, String> {
     let mut pat = raw.trim();
     if pat.is_empty() {
         return Err("glob pattern must be non-empty".to_string());
@@ -160,7 +160,7 @@ fn compile_relative_glob(raw: &str) -> Result<GlobSet, String> {
         .map_err(|e| format!("invalid glob pattern \"{raw}\": {e}"))
 }
 
-fn to_display_path(path: &Path, cwd: Option<&Path>) -> String {
+pub(crate) fn to_display_path(path: &Path, cwd: Option<&Path>) -> String {
     if let Some(base) = cwd
         && let Ok(rel) = path.strip_prefix(base)
     {
@@ -173,7 +173,7 @@ fn to_display_path(path: &Path, cwd: Option<&Path>) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn make_walk_builder(root: &Path, ignored: bool, follow_links: bool) -> WalkBuilder {
+pub(crate) fn make_walk_builder(root: &Path, ignored: bool, follow_links: bool) -> WalkBuilder {
     let mut wb = WalkBuilder::new(root);
     wb.standard_filters(!ignored);
     wb.follow_links(follow_links);
@@ -189,7 +189,7 @@ fn make_walk_builder(root: &Path, ignored: bool, follow_links: bool) -> WalkBuil
     wb
 }
 
-fn is_vcs_dir(entry: &ignore::DirEntry) -> bool {
+pub(crate) fn is_vcs_dir(entry: &ignore::DirEntry) -> bool {
     entry.depth() > 0
         && entry.file_type().is_some_and(|ft| ft.is_dir())
         && entry
@@ -198,7 +198,7 @@ fn is_vcs_dir(entry: &ignore::DirEntry) -> bool {
             .is_some_and(|name| VCS_DIRS.contains(&name))
 }
 
-fn map_io_error(display: &str, err: std::io::Error) -> (Option<String>, String) {
+pub(crate) fn map_io_error(display: &str, err: std::io::Error) -> (Option<String>, String) {
     match err.kind() {
         ErrorKind::NotFound => (Some("ENOENT".to_string()), format!("ENOENT: path not found: \"{display}\"")),
         ErrorKind::PermissionDenied => (Some("EACCES".to_string()), format!("EACCES: permission denied: \"{display}\"")),
