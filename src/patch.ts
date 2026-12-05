@@ -3,7 +3,8 @@ import { FsError } from "@deepseek-ai/dsh-fs";
 import type { FsInfo, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { DiffResultView, FileDiff, GenericCallView, ToolResult } from "@deepseek-ai/dsh-tools";
-import { runKit, sessionCwd } from "./kit.js";
+import type { CallEnvironment } from "./environment.js";
+import { runKit } from "./kit.js";
 import { PATCH_DIFF_META_MAX_BYTES, computeBoundedHunkDiffs, diffsFromMeta } from "./patch-diff.js";
 import { PatchSandboxController } from "./sandbox.js";
 import type { FsEscalationArgs } from "./sandbox.js";
@@ -247,7 +248,7 @@ const PATCH_OP_SCHEMA = {
   ] as const,
 };
 
-export function applyPatchTool(ctx: Context): void {
+export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
   const sandbox = new PatchSandboxController(ctx);
   const diffsByArgs = new WeakMap<object, FileDiff[]>();
 
@@ -354,11 +355,12 @@ export function applyPatchTool(ctx: Context): void {
           };
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => false,
       async execute(args: PatchArgs, exec) {
         const specs = normalizeFileSpecs(args);
-        const sandboxPolicy = await sandbox.resolvePolicy("patch", args, exec);
-        const cwd = await sessionCwd(ctx, exec);
+        const files = await env.files(exec);
+        const sandboxPolicy = await files.policy(await sandbox.resolvePolicy("patch", args, exec));
 
         interface LoadedTarget {
           spec: FileEditsSpec;
@@ -369,8 +371,8 @@ export function applyPatchTool(ctx: Context): void {
         }
         const loaded: LoadedTarget[] = await Promise.all(
           specs.map(async (spec) => {
-            const target = await ctx.fs.resolve(spec.path, { cwd, signal: exec.signal });
-            const info = await ctx.fs.stat(target, exec.signal);
+            const target = await files.fs.resolve(spec.path, files.resolveOptions);
+            const info = await files.fs.stat(target, exec.signal);
             if (info === undefined) {
               ctx.emit("fs/observed", target, { kind: "absent" }, exec);
               throw new FsError(
@@ -392,7 +394,7 @@ export function applyPatchTool(ctx: Context): void {
               );
             }
             const version = editGuard?.version ?? info.version;
-            const text = await ctx.fs.readText(target, exec.signal);
+            const text = await files.fs.readText(target, exec.signal);
             if (text.includes("\0")) {
               throw new FsError(
                 `cannot patch "${target.displayPath}": binary file (contains NUL byte)`,
@@ -430,7 +432,7 @@ export function applyPatchTool(ctx: Context): void {
         };
 
         const staged = await runKit<KitStageResponse>("stagePatch", stageReq, {
-          cwd,
+          cwd: files.nativeCwd,
           signal: exec.signal,
           caller: "patch",
         });
@@ -447,7 +449,7 @@ export function applyPatchTool(ctx: Context): void {
             if (summary.afterContent === undefined) continue;
             const item = byPath.get(summary.path);
             if (item === undefined) continue;
-            const written = await ctx.fs.writeText(
+            const written = await files.fs.writeText(
               item.target,
               summary.afterContent,
               item.intent,
@@ -460,7 +462,7 @@ export function applyPatchTool(ctx: Context): void {
               { kind: "present", version: written.version },
               exec,
             );
-            affectedPaths.push(ctx.fs.processPath(item.target));
+            affectedPaths.push(files.fs.processPath(item.target));
             if (remainingDiffBytes > 0) {
               const computed = computeBoundedHunkDiffs(
                 item.spec.path,

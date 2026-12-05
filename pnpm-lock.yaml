@@ -7,6 +7,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: link:../../deepseek-harness/vendor/cordis
@@ -14,9 +18,15 @@ importers:
       '@deepseek-ai/dsh-brand':
         specifier: link:../../deepseek-harness/packages/util/brand
         version: link:../../deepseek-harness/packages/util/brand
+      '@deepseek-ai/dsh-environment':
+        specifier: link:../../deepseek-harness/packages/experimental/environment
+        version: link:../../deepseek-harness/packages/experimental/environment
       '@deepseek-ai/dsh-fs':
         specifier: link:../../deepseek-harness/packages/fs/fs
         version: link:../../deepseek-harness/packages/fs/fs
+      '@deepseek-ai/dsh-fs-env':
+        specifier: link:../../deepseek-harness/packages/fs/fs-env
+        version: link:../../deepseek-harness/packages/fs/fs-env
       '@deepseek-ai/dsh-llm':
         specifier: link:../../deepseek-harness/packages/llm/llm
         version: link:../../deepseek-harness/packages/llm/llm
@@ -820,6 +830,9 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
+  zod@4.6.6:
+    resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
+
 snapshots:
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
@@ -1308,3 +1321,5 @@ snapshots:
     dependencies:
       siginfo: 2.0.0
       stackback: 0.0.2
+
+  zod@4.6.6: {}

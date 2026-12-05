@@ -2,7 +2,8 @@ import type { Context } from "@deepseek-ai/cordis";
 import { FsError } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
-import { hostPath, lineHash, runKit, sessionCwd, splitLines } from "./kit.js";
+import type { CallEnvironment } from "./environment.js";
+import { hostPath, lineHash, runKit, splitLines } from "./kit.js";
 
 interface KitReadLine {
   number: number;
@@ -73,7 +74,7 @@ function formatHashedLines(lines: readonly KitReadLine[]): string {
   return lines.map((l) => `${l.ref}| ${l.text}`).join("\n");
 }
 
-export function applyReadTool(ctx: Context): void {
+export function applyReadTool(ctx: Context, env: CallEnvironment): void {
   ctx.tools.register(
     defineTool({
       name: "read",
@@ -158,15 +159,16 @@ export function applyReadTool(ctx: Context): void {
           ];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => true,
       async execute(args: ReadArgs, exec) {
         if (args.path.trim().length === 0) {
           throw new ToolArgsError(["path must be a non-empty string"]);
         }
         const range = resolveRange(args);
-        const cwd = await sessionCwd(ctx, exec);
-        const target = await ctx.fs.resolve(args.path, { cwd, signal: exec.signal });
-        const info = await ctx.fs.stat(target, exec.signal);
+        const files = await env.files(exec);
+        const target = await files.fs.resolve(args.path, files.resolveOptions);
+        const info = await files.fs.stat(target, exec.signal);
         if (info === undefined) {
           ctx.emit("fs/observed", target, { kind: "absent" }, exec);
           throw new FsError(`cannot read "${target.displayPath}": not found`, "FS_NOT_FOUND");
@@ -178,14 +180,14 @@ export function applyReadTool(ctx: Context): void {
           );
         }
 
-        const processPath = hostPath(ctx, ctx.fs.processPath(target));
+        const processPath = files.local ? hostPath(ctx, files.fs.processPath(target)) : undefined;
         let lines: KitReadLine[] | undefined;
         let totalLines = 0;
 
         if (processPath !== undefined) {
           const req = { path: processPath, display: args.path, ...range };
           const resp = await runKit<KitReadResponse>("read", req, {
-            cwd,
+            cwd: files.nativeCwd,
             signal: exec.signal,
             caller: "read",
           });
@@ -198,7 +200,7 @@ export function applyReadTool(ctx: Context): void {
         }
 
         if (lines === undefined) {
-          const rawText = await ctx.fs.readText(target, exec.signal);
+          const rawText = await files.fs.readText(target, exec.signal);
           const all = splitLines(rawText);
           totalLines = all.length;
           const s = range.start ?? 1;

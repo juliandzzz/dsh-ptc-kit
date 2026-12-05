@@ -6,6 +6,7 @@ import type {} from "@deepseek-ai/dsh-system-prompt";
 import type {} from "@deepseek-ai/dsh-tools";
 import type {} from "@deepseek-ai/dsh-working-directory";
 import { applyCheckTool } from "./check.js";
+import { CallEnvironment } from "./environment.js";
 import { applyGlobTool } from "./glob.js";
 import { applyGrepTool } from "./grep.js";
 import { applyAstGrepTool } from "./ast-grep.js";
@@ -104,16 +105,17 @@ export function apply(ctx: Context, config: Config): void {
   const maxGlob = config.defaultMaxGlobResults ?? 2000;
   const maxGrep = config.defaultMaxGrepMatches ?? 500;
   const maxAstGrep = config.defaultMaxAstGrepMatches ?? 200;
-  if (config.read !== false) applyReadTool(ctx);
-  if (config.glob !== false) applyGlobTool(ctx, maxGlob);
-  if (config.grep !== false) applyGrepTool(ctx, maxGrep);
+  const env = new CallEnvironment(ctx);
+  if (config.read !== false) applyReadTool(ctx, env);
+  if (config.glob !== false) applyGlobTool(ctx, env, maxGlob);
+  if (config.grep !== false) applyGrepTool(ctx, env, maxGrep);
   if (config.astGrep !== false) applyAstGrepTool(ctx, maxAstGrep);
-  if (config.outline !== false) applyOutlineTool(ctx);
-  if (config.patch !== false) applyPatchTool(ctx);
-  if (config.createFile !== false) applyCreateFileTool(ctx);
-  if (config.moveFile !== false) applyMoveFileTool(ctx);
-  if (config.deleteFile !== false) applyDeleteFileTool(ctx);
-  if (config.check !== false) applyCheckTool(ctx);
+  if (config.outline !== false) applyOutlineTool(ctx, env);
+  if (config.patch !== false) applyPatchTool(ctx, env);
+  if (config.createFile !== false) applyCreateFileTool(ctx, env);
+  if (config.moveFile !== false) applyMoveFileTool(ctx, env);
+  if (config.deleteFile !== false) applyDeleteFileTool(ctx, env);
+  if (config.check !== false) applyCheckTool(ctx, env);
   if (typeof ctx.on === "function") {
     applyOutputBudget(ctx, resolveOutputBudgetConfig(config.outputBudget));
   }

@@ -1,7 +1,9 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { GenericCallView } from "@deepseek-ai/dsh-tools";
+import type { CallEnvironment } from "./environment.js";
 import { assertHostSearch, expandTilde, runKit, sessionCwd } from "./kit.js";
+import { remoteGrep } from "./remote-search.js";
 
 interface KitGrepMatch {
   path: string;
@@ -33,7 +35,7 @@ function formatGrepMatches(matches: readonly KitGrepMatch[]): string {
   return matches.map((m) => `${m.path}:${m.ref}: ${m.line.trim()}`).join("\n");
 }
 
-export function applyGrepTool(ctx: Context, defaultMaxMatches: number): void {
+export function applyGrepTool(ctx: Context, env: CallEnvironment, defaultMaxMatches: number): void {
   ctx.tools.register(
     defineTool({
       name: "grep",
@@ -106,6 +108,7 @@ export function applyGrepTool(ctx: Context, defaultMaxMatches: number): void {
           ];
         },
       },
+      environment: "bound",
       isConcurrencySafe: () => true,
       async execute(args: GrepArgs, exec) {
         if (args.pattern.length === 0) {
@@ -118,7 +121,6 @@ export function applyGrepTool(ctx: Context, defaultMaxMatches: number): void {
         if (!Number.isSafeInteger(maxMatches) || maxMatches < 0) {
           throw new ToolArgsError(["maxMatches must be a non-negative integer"]);
         }
-        const cwd = await sessionCwd(ctx, exec);
         const req = {
           pattern: args.pattern,
           ...(args.path !== undefined ? { path: expandTilde(args.path) } : {}),
@@ -131,6 +133,11 @@ export function applyGrepTool(ctx: Context, defaultMaxMatches: number): void {
           followLinks: args.followLinks ?? false,
           maxMatches,
         };
+        if (exec.environment !== undefined) {
+          const remote = await remoteGrep(env, exec, exec.environment, req);
+          return { ...remote, formatted: formatGrepMatches(remote.matches) };
+        }
+        const cwd = await sessionCwd(ctx, exec);
         assertHostSearch(ctx, cwd, req.path);
         const resp = await runKit<KitGrepResponse>("grep", req, {
           cwd,

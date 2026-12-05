@@ -258,7 +258,13 @@ describe("output-budget tools/post-execute hook", () => {
     }
 
     const nested = await h.run(
-      { name: "run_code", parent: Symbol("outer") as NonNullable<ToolExecution["parent"]> },
+      {
+        name: "run_code",
+        parent: {
+          token: Symbol("outer") as NonNullable<ToolExecution["parent"]>["token"],
+          environment: undefined,
+        },
+      },
       { content: [{ type: "text", text: huge }] },
     );
     expect(nested).toEqual({ kind: "accept" });
