@@ -119,8 +119,9 @@ inspect({
 | `read` | Reads UTF-8 files (whole file, line range, or symmetric context window) with `line#hash` anchors ready for patching. |
 | `glob` | Fast `.gitignore`-aware file discovery sorted by modification time (`ignored: true` to include hidden/ignored files; `followLinks: true` to traverse symlinks). |
 | `grep` | Single-pass regex or literal content search with `line#hash` anchors, case-insensitive matching, path-relative include globs, and optional `ignored` / `followLinks` flags. |
+| `ast_grep` | Structural tree-sitter AST search with metavariables (`$VAR`, `$$$ARGS`, `$_`), returning verified `startRef`/`endRef` (`line#hash`), captured bindings, and enclosing symbol names across all tree-sitter grammars. |
 | `outline` | Structural code and document outlines across 59 languages and formats with symbol spans and enclosing-declaration lookup (`atLine`). |
-| `patch` | Atomic single- or multi-file edits to existing files by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, or scoped find/replace, with bounded hunk diff metadata for DSH UI cards. |
+| `patch` | Atomic single- or multi-file edits to existing files by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, scoped literal find/replace, or tree-sitter AST rewrite (`{ ast, rewrite }`), with bounded hunk diff metadata for DSH UI cards. |
 | `create_file` | Create a new UTF-8 file from a string or line array (refuses existing files by default unless `overwrite: true`). |
 | `move_file` | Move or rename a regular file via `ctx.fs.moveFile` (refuses symlinks, self-moves, and existing destinations unless `overwrite: true`). |
 | `delete_file` | Delete a regular file via `ctx.fs.deleteFile` (refuses directories and symlinks). |
@@ -189,6 +190,7 @@ All options are optional and work out of the box with sensible defaults:
 | `read` | `boolean` | `true` | Enable the `read` tool. |
 | `glob` | `boolean` | `true` | Enable the `glob` tool. |
 | `grep` | `boolean` | `true` | Enable the `grep` tool. |
+| `astGrep` | `boolean` | `true` | Enable the `ast_grep` tool. |
 | `outline` | `boolean` | `true` | Enable the `outline` tool. |
 | `patch` | `boolean` | `true` | Enable the `patch` tool. |
 | `createFile` | `boolean` | `true` | Enable the `create_file` tool. |
@@ -197,6 +199,7 @@ All options are optional and work out of the box with sensible defaults:
 | `check` | `boolean` | `true` | Enable the `check` tool. |
 | `defaultMaxGlobResults` | `number` | `2000` | Default maximum paths returned by `glob` (`0` = unlimited). |
 | `defaultMaxGrepMatches` | `number` | `500` | Default maximum matches returned by `grep` (`0` = unlimited). |
+| `defaultMaxAstGrepMatches` | `number` | `200` | Default maximum matches returned by `ast_grep` (`0` = unlimited). |
 | `promptGuide` | `string \| { ptc?: string; standard?: string }` | *(none)* | Workflow guide markdown injected after tool schemas (no prompt prose is hardcoded in plugin source). |
 | `modelGuidance` | `boolean` | `true` | Master toggle for configured `modelRules` (`false` disables all rules without deleting them from config). |
 | `modelRules` | `ModelPromptRule[]` | `[]` | Model-specific guidance rules configured in `cordis.patch.yml`. |

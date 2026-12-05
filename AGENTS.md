@@ -12,9 +12,9 @@
 
 | Area | Entrypoint |
 | --- | --- |
-| Cordis tool registration and tool policies | `src/index.ts`, `src/{read,glob,grep,outline,patch,patch-diff,file-ops,check}.ts` |
+| Cordis tool registration and tool policies | `src/index.ts`, `src/{read,glob,grep,ast-grep,outline,patch,patch-diff,file-ops,check}.ts` |
 | Native bridge and cooperative cancellation | `src/kit.ts`, `crates/ptc-kit-napi/src/lib.rs`, `crates/ptc-kit/src/cancel.rs` |
-| Static grammars and extraction | `crates/ptc-kit-grammars/grammars.json`, `crates/ptc-kit/src/lang/mod.rs` |
+| Static grammars, extraction, and AST search/rewrite | `crates/ptc-kit-grammars/grammars.json`, `crates/ptc-kit/src/lang/mod.rs`, `crates/ptc-kit/src/ast_grep.rs` |
 | CLI for independent use and benchmarks | `crates/ptc-kit/src/main.rs` |
 | Output budgeting and model guidance | `src/output-budget.ts`, `src/prompt.ts` |
 

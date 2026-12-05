@@ -9,7 +9,7 @@ import type {} from "@deepseek-ai/dsh-working-directory";
 const require = createRequire(import.meta.url);
 const addonPath = fileURLToPath(new URL("../lib/ptc-kit.node", import.meta.url));
 
-type Operation = "read" | "glob" | "grep" | "outline" | "stagePatch" | "diag";
+type Operation = "read" | "glob" | "grep" | "astGrep" | "outline" | "stagePatch" | "diag";
 
 interface NativeCancellation {
   abort(): void;

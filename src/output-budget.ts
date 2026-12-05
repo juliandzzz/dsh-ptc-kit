@@ -13,7 +13,7 @@ export interface OutputBudgetConfig {
   maxBytes?: number;
   /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for general non-error sub-calls (`bash`, `check`, `job_output`, `mcp__hub__call`, etc.). Set 0 to disable dispatch-log trimming. Defaults to 1024 (1 KiB). */
   dispatchLogMaxBytes?: number;
-  /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for high-frequency navigation and context-loading sub-calls (`read`, `grep`, `glob`, `outline`, `skill`, `list_agents`, `memory`, `history`), summarized to a single header line plus omitted counts. Set 0 to use `dispatchLogMaxBytes` without single-line summarization. Defaults to 256. */
+  /** Maximum UTF-8 bytes kept in persisted `tool/ptc-dispatch` logs for high-frequency navigation and context-loading sub-calls (`read`, `grep`, `ast_grep`, `glob`, `outline`, `skill`, `list_agents`, `memory`, `history`), summarized to a single header line plus omitted counts. Set 0 to use `dispatchLogMaxBytes` without single-line summarization. Defaults to 256. */
   dispatchLogSummaryMaxBytes?: number;
 }
 
@@ -66,6 +66,7 @@ const MAX_STRUCTURE_DEPTH = 2;
 const SUMMARY_DISPATCH_LOG_TOOLS = new Set([
   "read",
   "grep",
+  "ast_grep",
   "glob",
   "outline",
   "skill",

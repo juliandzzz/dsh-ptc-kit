@@ -15,7 +15,15 @@ type PatchOp =
   | { from: string; to?: string; lines: string[] }
   | { before: string; lines: string[] }
   | { after: string; lines: string[] }
-  | { in?: string; find: string; replace: string; all?: boolean };
+  | { in?: string; find: string; replace: string; all?: boolean }
+  | {
+      in?: string;
+      ast: string;
+      rewrite: string;
+      all?: boolean;
+      selector?: string;
+      strictness?: "cst" | "smart" | "ast" | "relaxed" | "signature" | "template";
+    };
 
 interface FileEditsSpec {
   path: string;
@@ -198,6 +206,44 @@ const PATCH_OP_SCHEMA = {
         },
       },
     },
+    {
+      type: "object" as const,
+      additionalProperties: false,
+      description:
+        "Tree-sitter AST pattern rewrite with metavariables ($VAR, $$$ARGS), optionally scoped inside a symbol.",
+      properties: {
+        in: {
+          type: "string" as const,
+          description: "Optional symbol name to scope the AST rewrite to.",
+        },
+        ast: {
+          type: "string" as const,
+          required: true as const,
+          description:
+            'AST pattern in target language syntax with optional $VAR / $$$ARGS metavariables (e.g. "oldApi($A, $B)").',
+        },
+        rewrite: {
+          type: "string" as const,
+          required: true as const,
+          description:
+            'Replacement template referencing captured metavariables (e.g. "newApi({ b: $B, a: $A })").',
+        },
+        all: {
+          type: "boolean" as const,
+          description: "Rewrite all AST matches instead of requiring uniqueness. Default false.",
+        },
+        selector: {
+          type: "string" as const,
+          description:
+            "Optional tree-sitter node kind selector for non-statement fragment patterns.",
+        },
+        strictness: {
+          type: "string" as const,
+          enum: ["cst", "smart", "ast", "relaxed", "signature", "template"] as const,
+          description: 'Match strictness ("smart" default).',
+        },
+      },
+    },
   ] as const,
 };
 
@@ -209,7 +255,7 @@ export function applyPatchTool(ctx: Context): void {
     defineTool({
       name: "patch",
       description:
-        "Atomically verify and apply edits to one or more existing UTF-8 text files. Supports symbol replace/insert (from outline), verified line#hash replace/insert (from read/grep), and literal or symbol-scoped find/replace. All files and ops are verified before any file is written; hash mismatches report drift hints and closest lines.",
+        "Atomically verify and apply edits to one or more existing UTF-8 text files. Supports symbol replace/insert (from outline), verified line#hash replace/insert (from read/grep/ast_grep), literal or symbol-scoped find/replace, and tree-sitter AST pattern rewrites ({ ast, rewrite }). All files and ops are verified before any file is written; hash mismatches report drift hints and closest lines.",
       parameters: {
         files: {
           type: "array",
@@ -518,6 +564,20 @@ function serializeOp(op: PatchOp, label: string): Record<string, unknown> {
       replace: op.replace,
       all: Boolean(op.all),
       ...(op.in !== undefined ? { in: op.in } : {}),
+    };
+  }
+  if ("ast" in op) {
+    if (op.ast.trim().length === 0) throw new ToolArgsError([`${label}.ast must be non-empty`]);
+    return {
+      mode: "ast",
+      ast: op.ast,
+      rewrite: op.rewrite,
+      all: Boolean(op.all),
+      ...(op.in !== undefined ? { in: op.in } : {}),
+      ...(op.selector !== undefined && op.selector.trim().length > 0
+        ? { selector: op.selector }
+        : {}),
+      ...(op.strictness !== undefined ? { strictness: op.strictness } : {}),
     };
   }
   throw new ToolArgsError([`${label}: unrecognized patch operation`]);

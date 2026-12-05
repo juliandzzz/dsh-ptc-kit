@@ -8,6 +8,7 @@ import type {} from "@deepseek-ai/dsh-working-directory";
 import { applyCheckTool } from "./check.js";
 import { applyGlobTool } from "./glob.js";
 import { applyGrepTool } from "./grep.js";
+import { applyAstGrepTool } from "./ast-grep.js";
 import { applyOutlineTool } from "./outline.js";
 import { applyPatchTool } from "./patch.js";
 import { applyCreateFileTool, applyDeleteFileTool, applyMoveFileTool } from "./file-ops.js";
@@ -27,6 +28,8 @@ export interface Config {
   glob?: boolean;
   /** Register single-pass hashed `grep` tool. Defaults to true. */
   grep?: boolean;
+  /** Register tree-sitter structural `ast_grep` tool. Defaults to true. */
+  astGrep?: boolean;
   /** Register structural `outline` tool. Defaults to true. */
   outline?: boolean;
   /** Register atomic symbol/hash `patch` tool. Defaults to true. */
@@ -43,6 +46,8 @@ export interface Config {
   defaultMaxGlobResults?: number;
   /** Default max matches returned by `grep` (0 = unlimited). Defaults to 500. */
   defaultMaxGrepMatches?: number;
+  /** Default max matches returned by `ast_grep` (0 = unlimited). Defaults to 200. */
+  defaultMaxAstGrepMatches?: number;
   /** Optional workflow guide markdown injected after TOOLS_SDK (string or `{ ptc?, standard? }`; omitted injects nothing). */
   promptGuide?: PromptGuideConfig;
   /** Inject configured model-scoped guidance rules into system prompt. Defaults to true. */
@@ -57,6 +62,7 @@ export const Config: z<Config> = z.object({
   read: z.boolean().default(true),
   glob: z.boolean().default(true),
   grep: z.boolean().default(true),
+  astGrep: z.boolean().default(true),
   outline: z.boolean().default(true),
   patch: z.boolean().default(true),
   createFile: z.boolean().default(true),
@@ -65,6 +71,7 @@ export const Config: z<Config> = z.object({
   check: z.boolean().default(true),
   defaultMaxGlobResults: z.number().default(2000),
   defaultMaxGrepMatches: z.number().default(500),
+  defaultMaxAstGrepMatches: z.number().default(200),
   promptGuide: z.union([z.string(), z.object({ ptc: z.string(), standard: z.string() })]),
   modelGuidance: z.boolean().default(true),
   modelRules: z
@@ -96,9 +103,11 @@ export const Config: z<Config> = z.object({
 export function apply(ctx: Context, config: Config): void {
   const maxGlob = config.defaultMaxGlobResults ?? 2000;
   const maxGrep = config.defaultMaxGrepMatches ?? 500;
+  const maxAstGrep = config.defaultMaxAstGrepMatches ?? 200;
   if (config.read !== false) applyReadTool(ctx);
   if (config.glob !== false) applyGlobTool(ctx, maxGlob);
   if (config.grep !== false) applyGrepTool(ctx, maxGrep);
+  if (config.astGrep !== false) applyAstGrepTool(ctx, maxAstGrep);
   if (config.outline !== false) applyOutlineTool(ctx);
   if (config.patch !== false) applyPatchTool(ctx);
   if (config.createFile !== false) applyCreateFileTool(ctx);
