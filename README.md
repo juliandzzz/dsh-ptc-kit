@@ -245,7 +245,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
 
       - **Closed-loop execution**: Treat each `run_code` call as a TypeScript program that completes an entire deterministic closed loop. End the turn only at the next genuine semantic decision or final answer — stay inside the same `run_code` call while the next read, `line.ref` lookup, edit, check, or failure-line lookup is already deterministic:
         - **Read phase**: Batch independent parallel-safe calls (`glob`, `grep`, `ast_grep`, `outline`, `read`, `check`) in `Promise.all` / `Promise.allSettled` ahead of exclusive calls (`patch`, `create_file`, `move_file`, `delete_file`, `bash`) so exclusive barriers never split a read batch; attach `.catch(() => null)` on speculative paths.
-        - **Transform & write phase**: Run control flow, filtering, parsing, and `line.ref` extraction in TypeScript (zero context tokens). Combine related multi-file edits into one atomic `tools.patch` (sequenced with `create_file`/`move_file`/`delete_file` when needed); for structural queries or multi-file syntax refactors, chain `tools.ast_grep` (filtering `m.captures` / `m.enclosing` in TypeScript) into `tools.patch` (`{ ast, rewrite, all: true }`). Reserve `tools.bash` for external CLI/git/network/process programs — never file listing, reading, or text/AST search (`glob`/`grep`/`ast_grep`/`outline`/`read` are native Rust/ripgrep tools that accept any path including `/tmp` and run in parallel) — keeping each call to one program (await short ones sequentially outside `Promise.all`; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`; use `tools.check` for parallel build/test/lint/typecheck; delegate only heavy multi-MB/tabular CSV/Parquet/JSONL processing to a dedicated Node/Python/DuckDB script).
+        - **Transform & write phase**: Run control flow, filtering, parsing, and `line.ref` extraction in TypeScript (zero context tokens). Bind large `create_file` or `patch` payloads to top-level `const` line arrays **before** `await`ing reads/writes (never inline in the tool call or inside blocks): `run_code` retains initialized top-level variables across calls even if a later tool call throws, so retries reuse or tweak the variable instead of regenerating the text. Combine related multi-file edits into one atomic `tools.patch` (sequenced with `create_file`/`move_file`/`delete_file` when needed); for structural queries or multi-file syntax refactors, chain `tools.ast_grep` (filtering `m.captures` / `m.enclosing` in TypeScript) into `tools.patch` (`{ ast, rewrite, all: true }`). Reserve `tools.bash` for external CLI/git/network/process programs — never file listing, reading, or text/AST search (`glob`/`grep`/`ast_grep`/`outline`/`read` are native Rust/ripgrep tools that accept any path including `/tmp` and run in parallel) — keeping each call to one program (await short ones sequentially outside `Promise.all`; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`; use `tools.check` for parallel build/test/lint/typecheck; delegate only heavy multi-MB/tabular CSV/Parquet/JSONL processing to a dedicated Node/Python/DuckDB script).
         - **Close the loop**: When you know a target file but lack a fresh `line#hash`, call `read` → extract `line.ref` → apply `patch` in the same turn. Close every write turn on either parallel `tools.check` (plus reading the first failure location when red) or prefetching the next edit target's fresh `line#hash` via `read`/`outline` (always re-read before a second edit pass on the same file).
       - **Context boundary**: Computation inside `run_code` costs zero context tokens; `inspect(...)` is the boundary.
         - Outline unfamiliar large files (>150 lines) or resolve `grep` hits via `outline({ path, atLine })` before slicing exact spans with `read({ path, start, end })`.
@@ -327,16 +327,15 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       #### 3. Same-turn `read` -> `line.ref` -> `create_file` + multi-file `patch` -> parallel `check`
 
       ```typescript
+      // Bind large payloads to top-level consts before await so they survive runtime tool errors.
+      const clientLines = ["export function newClient() {", "  return {};", "}"];
       const [a, c] = await Promise.all([
         tools.read({ path: "src/a.ts", start: 1, end: 40 }),
         tools.read({ path: "src/c.ts", start: 1, end: 60 }),
       ]);
       const xLine = a.lines.find(l => l.text.includes("const x = 0;"));
       const importLine = c.lines.find(l => l.text.startsWith("import "));
-      await tools.create_file({
-        path: "src/client.ts",
-        content: ["export function newClient() {", "  return {};", "}"],
-      });
+      await tools.create_file({ path: "src/client.ts", content: clientLines });
       const patched = await tools.patch({
         files: [
           { path: "src/a.ts", edits: [{ from: xLine!.ref, lines: ["const x = 1;"] }] },
