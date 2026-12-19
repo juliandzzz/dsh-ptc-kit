@@ -262,7 +262,7 @@ describe("output-budget tools/post-execute hook", () => {
         name: "run_code",
         parent: {
           token: Symbol("outer") as NonNullable<ToolExecution["parent"]>["token"],
-          environment: undefined,
+          host: undefined,
         },
       },
       { content: [{ type: "text", text: huge }] },

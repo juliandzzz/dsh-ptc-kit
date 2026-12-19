@@ -1,11 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
-import type {
-  TerminalCallView,
-  ToolEnvironmentTarget,
-  ToolExecution,
-} from "@deepseek-ai/dsh-tools";
+import type { TerminalCallView, ToolExecution, ToolHostTarget } from "@deepseek-ai/dsh-tools";
 import type { SandboxExecutionPolicy } from "@deepseek-ai/dsh-sandbox";
 import type {} from "@deepseek-ai/dsh-shell";
 import type {} from "@deepseek-ai/dsh-shell-env";
@@ -95,7 +91,7 @@ interface CommandOutcome {
 async function runRemote(
   env: CallEnvironment,
   exec: ToolExecution,
-  target: ToolEnvironmentTarget,
+  target: ToolHostTarget,
   args: CheckArgs,
   timeoutMs: number,
   policy: SandboxExecutionPolicy | undefined,
@@ -206,7 +202,7 @@ export function applyCheckTool(ctx: Context, env: CallEnvironment): void {
           return [{ type: "text", text: `${header}\n${v.diagnostics ?? ""}${locs}` }];
         },
       },
-      environment: "bound",
+      host: "bound",
       // Independent checks are safe to overlap in Promise.all and parallel tool batches.
       isConcurrencySafe: () => true,
       async execute(args: CheckArgs, exec) {
@@ -238,8 +234,8 @@ export function applyCheckTool(ctx: Context, env: CallEnvironment): void {
         const t0 = Date.now();
         let res: CommandOutcome;
         let diagCwd: string;
-        if (exec.environment !== undefined) {
-          res = await runRemote(env, exec, exec.environment, args, timeoutMs, sandboxPolicy);
+        if (exec.host !== undefined) {
+          res = await runRemote(env, exec, exec.host, args, timeoutMs, sandboxPolicy);
           diagCwd = process.cwd();
         } else {
           const baseCwd = await sessionCwd(ctx, exec);

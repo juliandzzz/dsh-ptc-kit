@@ -153,7 +153,7 @@ export function applyOutlineTool(ctx: Context, env: CallEnvironment): void {
           return [{ type: "text", text: v.formatted }];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => true,
       async execute(args: OutlineArgs, exec) {
         if (args.path.trim().length === 0) {

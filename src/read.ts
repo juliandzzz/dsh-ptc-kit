@@ -159,7 +159,7 @@ export function applyReadTool(ctx: Context, env: CallEnvironment): void {
           ];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => true,
       async execute(args: ReadArgs, exec) {
         if (args.path.trim().length === 0) {

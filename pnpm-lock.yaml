@@ -18,15 +18,15 @@ importers:
       '@deepseek-ai/dsh-brand':
         specifier: link:../../deepseek-harness/packages/util/brand
         version: link:../../deepseek-harness/packages/util/brand
-      '@deepseek-ai/dsh-environment':
-        specifier: link:../../deepseek-harness/packages/experimental/environment
-        version: link:../../deepseek-harness/packages/experimental/environment
+      '@deepseek-ai/dsh-exec-host':
+        specifier: link:../../deepseek-harness/packages/experimental/exec-host
+        version: link:../../deepseek-harness/packages/experimental/exec-host
       '@deepseek-ai/dsh-fs':
         specifier: link:../../deepseek-harness/packages/fs/fs
         version: link:../../deepseek-harness/packages/fs/fs
-      '@deepseek-ai/dsh-fs-env':
-        specifier: link:../../deepseek-harness/packages/fs/fs-env
-        version: link:../../deepseek-harness/packages/fs/fs-env
+      '@deepseek-ai/dsh-fs-exec-host':
+        specifier: link:../../deepseek-harness/packages/fs/fs-exec-host
+        version: link:../../deepseek-harness/packages/fs/fs-exec-host
       '@deepseek-ai/dsh-llm':
         specifier: link:../../deepseek-harness/packages/llm/llm
         version: link:../../deepseek-harness/packages/llm/llm

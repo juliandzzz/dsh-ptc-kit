@@ -1,23 +1,19 @@
 /**
- * Per-call execution environment of the kit's tools. A local call uses `ctx.fs` in the Session's working directory and
- * may hand host paths to the native engine. A call whose `exec.environment` names a non-local environment reads and
- * writes through `ctx.environments` (`EnvironmentFiles`), runs commands and ripgrep there through one self-contained
+ * Per-call execution host of the kit's tools. A local call uses `ctx.fs` in the Session's working directory and
+ * may hand host paths to the native engine. A call whose `exec.host` names a non-local execution host reads and
+ * writes through `ctx.execHosts` (`ExecHostFiles`), runs commands and ripgrep there through one self-contained
  * function, and keeps the native engine to in-memory work on text this host received.
  * @module dsh-ptc-kit/environment
  */
 
 import type { Context } from "@deepseek-ai/cordis";
-import type {
-  EnvironmentContext,
-  EnvironmentRegistry,
-  EnvironmentRunner,
-} from "@deepseek-ai/dsh-environment";
+import type { ExecHostContext, ExecHostRegistry, ExecHostRunner } from "@deepseek-ai/dsh-exec-host";
 import type { FileSystem } from "@deepseek-ai/dsh-fs";
-import { EnvironmentFiles } from "@deepseek-ai/dsh-fs-env";
+import { ExecHostFiles } from "@deepseek-ai/dsh-fs-exec-host";
 import { remoteSandboxPolicy } from "@deepseek-ai/dsh-sandbox";
 import type { SandboxExecutionPolicy } from "@deepseek-ai/dsh-sandbox";
-import { EnvironmentUnavailableError } from "@deepseek-ai/dsh-tools";
-import type { ToolEnvironmentTarget, ToolExecution } from "@deepseek-ai/dsh-tools";
+import { HostUnavailableError } from "@deepseek-ai/dsh-tools";
+import type { ToolExecution, ToolHostTarget } from "@deepseek-ai/dsh-tools";
 import { z } from "zod";
 import { sessionCwd } from "./kit.js";
 
@@ -84,7 +80,7 @@ export interface RemoteExecResult {
  */
 async function remoteExec(
   request: RemoteExecRequest,
-  env: EnvironmentContext,
+  env: ExecHostContext,
 ): Promise<RemoteExecResult> {
   let argv = request.argv;
   if (request.ripgrep) {
@@ -119,26 +115,26 @@ const remoteExecResult = z.object({
 });
 
 interface Defined {
-  readonly environments: EnvironmentRegistry;
-  readonly files: EnvironmentFiles;
-  readonly exec: EnvironmentRunner<RemoteExecRequest, RemoteExecResult>;
+  readonly execHosts: ExecHostRegistry;
+  readonly files: ExecHostFiles;
+  readonly exec: ExecHostRunner<RemoteExecRequest, RemoteExecResult>;
 }
 
 /** Selects each call's files and runs its commands where the call targets. One instance per plugin load. */
 export class CallEnvironment {
   private defined: Defined | undefined;
 
-  /** @param ctx - plugin context supplying `ctx.fs`, the working directory, and the optional `environments` service. */
+  /** @param ctx - plugin context supplying `ctx.fs`, the working directory, and the optional `execHosts` service. */
   constructor(private readonly ctx: Context) {}
 
   /**
    * The files one call reads and writes.
    * @param exec - the call.
-   * @returns local files for a local call; the target environment's files otherwise.
-   * @throws EnvironmentUnavailableError when the call targets an environment and no `environments` service is loaded.
+   * @returns local files for a local call; the target execution host's files otherwise.
+   * @throws HostUnavailableError when the call targets an execution host and no `execHosts` service is loaded.
    */
   async files(exec: ToolExecution): Promise<CallFiles> {
-    const target = exec.environment;
+    const target = exec.host;
     if (target === undefined) {
       const cwd = await sessionCwd(this.ctx, exec);
       return {
@@ -150,8 +146,8 @@ export class CallEnvironment {
         policy: async (policy) => policy,
       };
     }
-    const { environments, files } = this.registry(target);
-    const handle = environments.handle(target.id);
+    const { execHosts, files } = this.registry(target);
+    const handle = execHosts.handle(target.id);
     return {
       fs: files.files(handle),
       cwd: target.cwd,
@@ -165,33 +161,33 @@ export class CallEnvironment {
         remoteSandboxPolicy(
           policy,
           target.cwd,
-          async () => (await environments.capabilities(handle, { signal: exec.signal })).cwd,
+          async () => (await execHosts.capabilities(handle, { signal: exec.signal })).cwd,
         ),
     };
   }
 
   /**
-   * Run one command in the environment a call targets.
+   * Run one command in the execution host a call targets.
    * @param exec - the call; supplies cancellation.
-   * @param target - the call's `exec.environment`.
+   * @param target - the call's `exec.host`.
    * @param request - argv, whether it is a ripgrep run, and its directory relative to the target's.
    * @param options - extra cancellation and the policy this host resolved for the call.
    * @returns the command outcome.
-   * @throws EnvironmentUnavailableError when no `environments` service is loaded.
+   * @throws HostUnavailableError when no `execHosts` service is loaded.
    */
   async exec(
     exec: ToolExecution,
-    target: ToolEnvironmentTarget,
+    target: ToolHostTarget,
     request: { argv: readonly string[]; ripgrep: boolean; workdir?: string | undefined },
     options: { signal?: AbortSignal; policy?: SandboxExecutionPolicy | undefined } = {},
   ): Promise<RemoteExecResult> {
-    const { environments, exec: run } = this.registry(target);
-    const handle = environments.handle(target.id);
+    const { execHosts, exec: run } = this.registry(target);
+    const handle = execHosts.handle(target.id);
     const signal = options.signal ?? exec.signal;
     const sandbox = await remoteSandboxPolicy(
       options.policy,
       target.cwd,
-      async () => (await environments.capabilities(handle, { signal })).cwd,
+      async () => (await execHosts.capabilities(handle, { signal })).cwd,
     );
     return run(
       handle,
@@ -206,14 +202,14 @@ export class CallEnvironment {
   }
 
   /** The loaded registry and the functions defined on it, redefined when the service instance changes. */
-  private registry(target: ToolEnvironmentTarget): Defined {
-    const environments = this.ctx.get("environments");
-    if (environments === undefined) throw new EnvironmentUnavailableError(target.id);
-    if (this.defined?.environments !== environments) {
+  private registry(target: ToolHostTarget): Defined {
+    const execHosts = this.ctx.get("execHosts");
+    if (execHosts === undefined) throw new HostUnavailableError(target.id);
+    if (this.defined?.execHosts !== execHosts) {
       this.defined = {
-        environments,
-        files: new EnvironmentFiles(environments),
-        exec: environments.define(remoteExec, { result: remoteExecResult }),
+        execHosts,
+        files: new ExecHostFiles(execHosts),
+        exec: execHosts.define(remoteExec, { result: remoteExecResult }),
       };
     }
     return this.defined;

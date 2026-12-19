@@ -6,7 +6,7 @@
  */
 
 import { posix } from "node:path";
-import type { ToolEnvironmentTarget, ToolExecution } from "@deepseek-ai/dsh-tools";
+import type { ToolExecution, ToolHostTarget } from "@deepseek-ai/dsh-tools";
 import type { CallEnvironment, RemoteExecResult } from "./environment.js";
 import { lineHash } from "./kit.js";
 
@@ -66,7 +66,7 @@ export interface RemoteGlobRequest {
 export async function remoteGlob(
   env: CallEnvironment,
   exec: ToolExecution,
-  target: ToolEnvironmentTarget,
+  target: ToolHostTarget,
   req: RemoteGlobRequest,
 ): Promise<{ root: string; paths: string[]; total: number; truncated: boolean }> {
   let pattern = req.pattern.trim();
@@ -130,7 +130,7 @@ interface RipgrepJsonMatch {
 export async function remoteGrep(
   env: CallEnvironment,
   exec: ToolExecution,
-  target: ToolEnvironmentTarget,
+  target: ToolHostTarget,
   req: RemoteGrepRequest,
 ): Promise<{ matches: RemoteGrepMatch[]; truncated: boolean }> {
   const include = req.include;

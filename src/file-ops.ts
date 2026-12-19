@@ -95,7 +95,7 @@ export function applyCreateFileTool(ctx: Context, env: CallEnvironment): void {
           };
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => false,
       async execute(args: CreateFileArgs, exec) {
         if (args.path.trim().length === 0) {
@@ -197,7 +197,7 @@ export function applyMoveFileTool(ctx: Context, env: CallEnvironment): void {
           return [{ type: "text", text: `${v.from} -> ${v.to}: moved${suffix}` }];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => false,
       async execute(args: MoveFileArgs, exec) {
         if (args.from.trim().length === 0) {
@@ -293,7 +293,7 @@ export function applyDeleteFileTool(ctx: Context, env: CallEnvironment): void {
           return [{ type: "text", text: `${v.path}: deleted (${v.removedLines}L)` }];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => false,
       async execute(args: DeleteFileArgs, exec) {
         if (args.path.trim().length === 0) {

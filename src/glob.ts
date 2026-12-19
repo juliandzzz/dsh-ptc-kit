@@ -75,7 +75,7 @@ export function applyGlobTool(ctx: Context, env: CallEnvironment, defaultMaxResu
           return [{ type: "text", text: `${header}\n${v.paths.join("\n")}` }];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => true,
       async execute(args: GlobArgs, exec) {
         if (args.pattern.trim().length === 0) {
@@ -95,8 +95,8 @@ export function applyGlobTool(ctx: Context, env: CallEnvironment, defaultMaxResu
           followLinks: args.followLinks ?? false,
           maxResults,
         };
-        if (exec.environment !== undefined) {
-          return remoteGlob(env, exec, exec.environment, req);
+        if (exec.host !== undefined) {
+          return remoteGlob(env, exec, exec.host, req);
         }
         const cwd = await sessionCwd(ctx, exec);
         assertHostSearch(ctx, cwd, req.path);

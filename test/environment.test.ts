@@ -7,12 +7,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import type { Fiber } from "@deepseek-ai/cordis";
 import { brandString } from "@deepseek-ai/dsh-brand";
-import EnvironmentRegistry from "@deepseek-ai/dsh-environment";
-import { serveConnection } from "@deepseek-ai/dsh-environment/src/daemon.ts";
-import type { ToolDefinition, ToolEnvironmentId, ToolRunContext } from "@deepseek-ai/dsh-tools";
+import ExecHostRegistry from "@deepseek-ai/dsh-exec-host";
+import { serveConnection } from "@deepseek-ai/dsh-exec-host/src/daemon.ts";
+import type { ToolDefinition, ToolHostId, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { apply, lineHash } from "../src/index.js";
 
-const buildHost = brandString<ToolEnvironmentId>("build-host");
+const buildHost = brandString<ToolHostId>("build-host");
 
 function findRipgrep(): string | undefined {
   try {
@@ -36,7 +36,7 @@ describe("calls bound to an execution environment", () => {
   const tools = new Map<string, ToolDefinition>();
 
   beforeAll(async () => {
-    fiber = await root.plugin(EnvironmentRegistry, {
+    fiber = await root.plugin(ExecHostRegistry, {
       maxFrameBytes: 64 * 1024,
       maxMessageBytes: 1024 * 1024,
       maxPending: 8,
@@ -44,9 +44,9 @@ describe("calls bound to an execution environment", () => {
       killGraceMs: 500,
       connectTimeoutMs: 10_000,
     });
-    const environments = root.get("environments")!;
-    environments.register(
-      { handle: environments.handle(buildHost), displayName: "Build host" },
+    const execHosts = root.get("execHosts")!;
+    execHosts.register(
+      { handle: execHosts.handle(buildHost), displayName: "Build host" },
       {
         async open() {
           const toDaemon = new PassThrough();
@@ -85,7 +85,7 @@ describe("calls bound to an execution environment", () => {
         },
       },
       get(name: string) {
-        return name === "environments" ? environments : undefined;
+        return name === "execHosts" ? execHosts : undefined;
       },
       emit() {},
       async waterfall(_event: string, _target: unknown, _exec: unknown, fallback: () => unknown) {
@@ -107,12 +107,12 @@ describe("calls bound to an execution environment", () => {
 
   async function call<T>(name: string, args: unknown): Promise<T> {
     const tool = tools.get(name)!;
-    expect(tool.environment).toBe("bound");
+    expect(tool.host).toBe("bound");
     const exec = {
       agent: {},
       callId: "env-call",
       signal: new AbortController().signal,
-      environment: { id: buildHost, cwd: remote },
+      host: { id: buildHost, cwd: remote },
     } as unknown as ToolRunContext;
     return (await tool.execute(args, exec)) as T;
   }

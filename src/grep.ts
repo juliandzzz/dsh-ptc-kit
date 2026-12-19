@@ -108,7 +108,7 @@ export function applyGrepTool(ctx: Context, env: CallEnvironment, defaultMaxMatc
           ];
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => true,
       async execute(args: GrepArgs, exec) {
         if (args.pattern.length === 0) {
@@ -133,8 +133,8 @@ export function applyGrepTool(ctx: Context, env: CallEnvironment, defaultMaxMatc
           followLinks: args.followLinks ?? false,
           maxMatches,
         };
-        if (exec.environment !== undefined) {
-          const remote = await remoteGrep(env, exec, exec.environment, req);
+        if (exec.host !== undefined) {
+          const remote = await remoteGrep(env, exec, exec.host, req);
           return { ...remote, formatted: formatGrepMatches(remote.matches) };
         }
         const cwd = await sessionCwd(ctx, exec);

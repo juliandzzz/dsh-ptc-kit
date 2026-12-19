@@ -355,7 +355,7 @@ export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
           };
         },
       },
-      environment: "bound",
+      host: "bound",
       isConcurrencySafe: () => false,
       async execute(args: PatchArgs, exec) {
         const specs = normalizeFileSpecs(args);
