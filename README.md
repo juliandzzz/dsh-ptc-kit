@@ -243,13 +243,11 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
     promptGuide: |
       ## Tool Calls
 
-      - **Closed-loop execution**: Treat each `run_code` call as a TypeScript program that completes an entire deterministic closed loop. End the turn only at the next genuine semantic decision or final answer — stay inside the same `run_code` call while the next read, `line.ref` lookup, edit, check, or failure-line lookup is already deterministic:
-        - **Read phase**: Batch independent parallel-safe calls (`glob`, `grep`, `ast_grep`, `outline`, `read`, `check`) in `Promise.all` / `Promise.allSettled` ahead of exclusive calls (`patch`, `create_file`, `move_file`, `delete_file`, `bash`) so exclusive barriers never split a read batch; attach `.catch(() => null)` on speculative paths.
-        - **Transform & write phase**: Run control flow, filtering, parsing, and `line.ref` extraction in TypeScript (zero context tokens). Bind large `create_file` or `patch` payloads to top-level `const` line arrays **before** `await`ing reads/writes (never inline in the tool call or inside blocks): `run_code` retains initialized top-level variables across calls even if a later tool call throws, so retries reuse or tweak the variable instead of regenerating the text. Combine related multi-file edits into one atomic `tools.patch` (sequenced with `create_file`/`move_file`/`delete_file` when needed); for structural queries or multi-file syntax refactors, chain `tools.ast_grep` (filtering `m.captures` / `m.enclosing` in TypeScript) into `tools.patch` (`{ ast, rewrite, all: true }`). Reserve `tools.bash` for external CLI/git/network/process programs — never file listing, reading, or text/AST search (`glob`/`grep`/`ast_grep`/`outline`/`read` are native Rust/ripgrep tools that accept any path including `/tmp` and run in parallel) — keeping each call to one program (await short ones sequentially outside `Promise.all`; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`; use `tools.check` for parallel build/test/lint/typecheck; delegate only heavy multi-MB/tabular CSV/Parquet/JSONL processing to a dedicated Node/Python/DuckDB script).
-        - **Close the loop**: When you know a target file but lack a fresh `line#hash`, call `read` → extract `line.ref` → apply `patch` in the same turn. Close every write turn on either parallel `tools.check` (plus reading the first failure location when red) or prefetching the next edit target's fresh `line#hash` via `read`/`outline` (always re-read before a second edit pass on the same file).
-      - **Context boundary**: Computation inside `run_code` costs zero context tokens; `inspect(...)` is the boundary.
-        - Outline unfamiliar large files (>150 lines) or resolve `grep` hits via `outline({ path, atLine })` before slicing exact spans with `read({ path, start, end })`.
-        - Parse `f.text`, filter `f.lines`, and inspect only `f.formatted` (keeping payloads compact instead of dumping full tool objects). On green `tools.check`, inspect `{ ok: true, durationMs }`; on red, inspect `diagnostics` plus the implicated source window.
+      - **Closed-loop turns**: Treat each `run_code` call as a TypeScript program that completes one deterministic phase — launch all independent tracks together in one `Promise.all`, chain discovery (`glob`/`grep`/`outline`) → TS filtering → `Promise.all(read)` when targets are clear, and close edit turns with `read` → `line.ref` → atomic `tools.patch` → parallel `tools.check` (plus reading the first failure window when red) or next-target prefetch. End the turn only at a genuine semantic decision or final answer; subagents deliver their final report directly in their closing reply.
+      - **Tool routing & state**:
+        - Use native parallel tools (`glob`, `grep`, `ast_grep`, `outline`, `read`) for all file discovery, reading, and search (including `/tmp`), attaching `.catch(() => null)` on speculative paths. Bind large `create_file` / `patch` payloads and multi-slice files to top-level `const` variables before `await`ing so later turns reuse them in memory. Combine related edits into one atomic `tools.patch` (or `ast_grep` → `{ ast, rewrite, all: true }`).
+        - Reserve sequential `tools.bash` outside `Promise.all` for single external CLI / `git` / network / process commands (`description` optional on short calls; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`). Use parallel `tools.check` for builds, tests, lints, and typechecks; delegate heavy multi-MB/tabular processing to a dedicated script.
+      - **`inspect(...)` & context**: Computation inside `run_code` costs zero context tokens; `inspect(...)` is the boundary. Outline unfamiliar large files (>150 lines) or resolve `grep` hits via `outline({ path, atLine })`, filter to compact outputs (`f.formatted`, `{ ok, durationMs }`, or failure diagnostics), and batch everything needed for the current decision. Always `inspect` `content` (and `resourceBase` when needed) after `tools.skill({ name })`. Earn every `run_code` turn with substantive external work; once sources are in context, complete derivations in one uninterrupted thinking pass.
       - **Runtime**: Use absolute `file://` URLs for local `await import(...)`, pass explicit executable paths and `env` (including `PATH`) when spawning child processes directly, and read small config/structured files in full before parsing.
 
       ### Examples
@@ -283,8 +281,8 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       );
 
       // 3. Run exclusive atomic CLI calls after parallel reads (never glued with `;` or pipes).
-      const status = await tools.bash({ description: "Get git status", command: "git status --porcelain=v1" });
-      const recent = await tools.bash({ description: "Get recent commits", command: "git log -n 3 --oneline" });
+      const status = await tools.bash({ command: "git status --porcelain=v1" });
+      const recent = await tools.bash({ command: "git log -n 3 --oneline" });
 
       const linesOf = r => (r.kind === "foreground" && r.exitCode === 0 ? r.stdout.text.split("\n").filter(Boolean) : []);
       const pkgJson = JSON.parse(pkg.text);
@@ -374,10 +372,9 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
         model: '(^|/)deepseek-'
         mode: ptc
         text: |
-          - Never use `tools.bash` to list, read, search, or parse files (`ls`, `find`, `cat`, `head`, `tail`, `sed`, `awk`, `wc`, `grep`, `rg`, or `python3 -c` text/JSON/HTML scripts — even inside `/tmp` clones or downloads). Always use the native parallel Rust/ripgrep tools (`tools.glob`, `tools.grep`, `tools.ast_grep`, `tools.outline`, `tools.read`) in `Promise.all` and filter, count, `JSON.parse`, or regex-extract directly in TypeScript; immediately leave `tools.bash` once a `git`/`curl`/CLI command finishes.
-          - Never put any `tools.bash` call inside `Promise.all` or pack multi-command shell scripts (`set -e`, `for`, `&&`, pipes) into `tools.bash`; batch parallel-safe reads/searches first, await single external CLI commands sequentially after, and run build/test/lint/format checks via `tools.check` in `Promise.all`.
-          - Close the full deterministic loop in one `run_code` turn — both for exploration (`glob`/`grep`/`outline` → filter in TS → `Promise.all(read)`) and for edits (`read` → `line.ref` → `patch` → `check` or next-target prefetch); never emit single-call `run_code` micro-turns or stop after a bare `tools.patch`.
-          - Use `symbol` or `from`/`to` `line#hash` spans for multi-line edits in `tools.patch`; never paste multi-line source blocks into `find`.
+          - Route all file inspection to native `tools.glob`/`grep`/`ast_grep`/`outline`/`read` in `Promise.all`, builds/tests/lints to `tools.check`, and single external CLI/`git` calls to sequential `tools.bash` outside `Promise.all`.
+          - Open Turn 1 with every independent track in one `Promise.all`, chain discovery into `Promise.all(read)` in the same turn, and keep multi-slice files in top-level `const` bindings for reuse instead of re-reading or spilling full files.
+          - Stay within the requested scope and use `symbol` or `from`/`to` `line#hash` spans for multi-line `tools.patch` edits.
       - id: gpt-no-redundant-sandbox-escalation
         model: '^gpt-'
         mode: any
@@ -387,6 +384,11 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
         mode: ptc
         role: root
         text: '- For bounded single-repo tasks (<30 files), execute directly in the main session with `Promise.all` and atomic multi-file `tools.patch`; do not spawn subagents, call `create_goal` for single-turn work, or reload already-loaded skills.'
+      - id: gpt-ptc-discipline
+        model: '^gpt-'
+        mode: ptc
+        text: |
+          - Earn every `run_code` turn with substantive work—unread evidence, non-trivial computation or symbolic verification, or disk mutations. Once sources are in context, finish long derivations in one uninterrupted thinking pass rather than chunking reasoning across filler tool calls.
       - id: gemini-ptc-discipline
         model: '^gemini-'
         mode: ptc
