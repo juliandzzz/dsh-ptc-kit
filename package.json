@@ -2,13 +2,14 @@
   "name": "dsh-ptc-kit",
   "version": "0.1.0",
   "description": "Fast Rust-backed coding toolset for DeepSeek Harness (DSH): hashed read/grep, .gitignore-aware glob, structural outline, atomic symbol/hash patch, concurrent bounded check, structure-aware output budgeting, and mode/model prompt guidance.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "files": [
     "lib",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {

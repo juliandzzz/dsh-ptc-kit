@@ -2,6 +2,7 @@
 name = "ptc-kit"
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 description = "Stateless Rust engine for LLM Programmatic Tool Calling (PTC): structural outlines, diagnostic parsing, and hash-verified patch staging"
 
 [dependencies]

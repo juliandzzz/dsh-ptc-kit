@@ -2,6 +2,7 @@
 name = "ptc-kit-grammars"
 version = "0.1.0"
 edition = "2024"
+license-file = "../../LICENSE"
 publish = false
 description = "Pinned, statically linked tree-sitter grammars for ptc-kit"
 

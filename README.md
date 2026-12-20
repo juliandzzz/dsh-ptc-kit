@@ -435,6 +435,6 @@ For architecture, module ownership, and coding-agent orientation, see [AGENTS.md
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (`MITNC-1.0`). See [LICENSE](LICENSE).
 
 Statically linked grammars keep their upstream licenses; see [third-party notices](crates/ptc-kit-grammars/THIRD_PARTY_NOTICES.md).
