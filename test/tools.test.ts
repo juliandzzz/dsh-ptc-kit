@@ -488,8 +488,11 @@ describe("dsh-ptc-kit plugin", () => {
       "export const a = 1;\nexport const b = 2;\n",
     );
     expect(
-      (createTool.output.presentationMeta?.(createArgs, created as never) as { diffs: unknown[] })
-        .diffs,
+      (
+        createTool.output.presentationMeta?.(createArgs, created as never) as
+          | { diffs: unknown[] }
+          | undefined
+      )?.diffs,
     ).toEqual([]);
 
     await h.call("create_file", { path: "empty.txt", content: [] });
