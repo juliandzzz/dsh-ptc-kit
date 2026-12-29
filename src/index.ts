@@ -18,6 +18,7 @@ import { applyPromptGuidance } from "./prompt.js";
 import type { ModelPromptRule, PromptGuideConfig } from "./prompt.js";
 import { applyOutputBudget, resolveOutputBudgetConfig } from "./output-budget.js";
 import type { OutputBudgetConfig } from "./output-budget.js";
+import { applyRunCodeSyntaxHint } from "./run-code-syntax-hint.js";
 
 export const name = "dsh-ptc-kit";
 export const inject = ["tools", "fs", "shell", "workingDirectory"] as const;
@@ -118,6 +119,7 @@ export function apply(ctx: Context, config: Config): void {
   if (config.check !== false) applyCheckTool(ctx, env);
   if (typeof ctx.on === "function") {
     applyOutputBudget(ctx, resolveOutputBudgetConfig(config.outputBudget));
+    applyRunCodeSyntaxHint(ctx);
   }
   if (typeof ctx.inject === "function") {
     ctx.inject(["systemPrompt"], (promptCtx) => {
@@ -150,3 +152,7 @@ export {
   resolveOutputBudgetConfig,
 } from "./output-budget.js";
 export type { OutputBudgetConfig, ResolvedOutputBudget } from "./output-budget.js";
+export {
+  applyRunCodeSyntaxHint,
+  formatRunCodeTypeScriptSyntaxHint,
+} from "./run-code-syntax-hint.js";

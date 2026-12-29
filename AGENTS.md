@@ -16,7 +16,7 @@
 | Native bridge and cooperative cancellation | `src/kit.ts`, `crates/ptc-kit-napi/src/lib.rs`, `crates/ptc-kit/src/cancel.rs` |
 | Static grammars, extraction, and AST search/rewrite | `crates/ptc-kit-grammars/grammars.json`, `crates/ptc-kit/src/lang/mod.rs`, `crates/ptc-kit/src/ast_grep.rs` |
 | CLI for independent use and benchmarks | `crates/ptc-kit/src/main.rs` |
-| Output budgeting and model guidance | `src/output-budget.ts`, `src/prompt.ts` |
+| Output budgeting, `run_code` syntax-hint shim, and model guidance | `src/output-budget.ts`, `src/run-code-syntax-hint.ts`, `src/prompt.ts` |
 
 ## Contracts
 
@@ -24,3 +24,4 @@
 - `patch` handles atomic multi-file edits and `src/file-ops.ts` handles single-file `create_file`/`move_file`/`delete_file` through `ctx.fs`, emitting bounded hunk diffs via `presentationMeta`; Rust preflight only sees staged `patch` sources. Keep optimistic version checks, symlink guards, sandbox approvals, and `fs/observed` in TypeScript. `check` executes through `ctx.shell`, not the native addon.
 - The addon computes off the Node event loop. Changes to filesystem loops and tree-sitter parsing must preserve cooperative aborts; running OS I/O is not forcibly interrupted.
 - `src/output-budget.ts` budgets outer `run_code` results and applies tiered trimming to persisted `tool/ptc-dispatch` logs separately from live sub-call results. Prompt guidance is config-driven; examples live in `README.md`.
+- **Temporary upstream workaround (`src/run-code-syntax-hint.ts`)**: `@deepseek-ai/dsh-ptc-runtime-node` (`worker.ts`) currently reports only `error.message` when `stripTypeScriptTypes()` throws, dropping Node's `:line` and `^^^^` code frame. `src/run-code-syntax-hint.ts` hooks `tools/post-execute` on failed outer `run_code` calls to re-parse `code` in-memory and append a compact `line:col` code frame (auto-disabling if the error already carries one). **Remove `src/run-code-syntax-hint.ts`, `test/run-code-syntax-hint.test.ts`, and its registration in `src/index.ts` as soon as upstream `ptc-runtime-node` preserves `stripTypeScriptTypes` code frames natively.**
