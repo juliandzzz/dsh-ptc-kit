@@ -121,7 +121,7 @@ inspect({
 | `grep` | Single-pass regex or literal content search with `line#hash` anchors, case-insensitive matching, path-relative include globs, and optional `ignored` / `followLinks` flags. |
 | `ast_grep` | Structural tree-sitter AST search with metavariables (`$VAR`, `$$$ARGS`, `$_`), returning verified `startRef`/`endRef` (`line#hash`), captured bindings, and enclosing symbol names across all tree-sitter grammars. |
 | `outline` | Structural code and document outlines across 59 languages and formats with symbol spans and enclosing-declaration lookup (`atLine`). |
-| `patch` | Atomic single- or multi-file edits to existing files by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, scoped literal find/replace, or tree-sitter AST rewrite (`{ ast, rewrite }`), with bounded hunk diff metadata for DSH UI cards. |
+| `patch` | Atomic single- or multi-file edits to existing files by symbol name (`symbol`, `beforeSymbol`, `afterSymbol`), verified `line#hash` range, scoped literal find/replace, or tree-sitter AST rewrite (`{ ast, rewrite }`), rejecting edits that introduce new tree-sitter syntax errors unless `allowSyntaxErrors: true`, with bounded hunk diff metadata for DSH UI cards. |
 | `create_file` | Create a new UTF-8 file from a string or line array (refuses existing files by default unless `overwrite: true`). |
 | `move_file` | Move or rename a regular file via `ctx.fs.moveFile` (refuses symlinks, self-moves, and existing destinations unless `overwrite: true`). |
 | `delete_file` | Delete a regular file via `ctx.fs.deleteFile` (refuses directories and symlinks). |
@@ -243,9 +243,9 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
     promptGuide: |
       ## Tool Calls
 
-      - **Closed-loop turns**: Treat each `run_code` call as a TypeScript program that completes one deterministic phase — launch all independent tracks together in one `Promise.all`, chain discovery (`glob`/`grep`/`outline`) → TS filtering → `Promise.all(read)` when targets are clear, and close edit turns with `read` → `line.ref` → atomic `tools.patch` → parallel `tools.check` (plus reading the first failure window when red) or next-target prefetch. End the turn only at a genuine semantic decision or final answer; subagents deliver their final report directly in their closing reply.
+      - **Closed-loop turns**: Treat each `run_code` call as a TypeScript program that completes one deterministic phase — launch all independent tracks together in one `Promise.all`, chain discovery (`glob`/`grep`/`outline`) → TS filtering → `Promise.all(read)` when targets are clear, and close edit turns with `outline`/`read` → atomic `tools.patch` → parallel `tools.check` (plus reading the first failure window when red) or next-target prefetch. End the turn only at a genuine semantic decision or final answer; subagents deliver their final report directly in their closing reply.
       - **Tool routing & state**:
-        - Use native parallel tools (`glob`, `grep`, `ast_grep`, `outline`, `read`) for all file discovery, reading, and search (including `/tmp`), attaching `.catch(() => null)` on speculative paths. Bind large `create_file` / `patch` payloads and multi-slice files to top-level `const` variables before `await`ing so later turns reuse them in memory. Combine related edits into one atomic `tools.patch` (or `ast_grep` → `{ ast, rewrite, all: true }`).
+        - Use native parallel tools (`glob`, `grep`, `ast_grep`, `outline`, `read`) for all file discovery, reading, and search (including `/tmp`), attaching `.catch(() => null)` on speculative paths. Bind large `create_file` / `patch` payloads and multi-slice files to top-level `const` variables before `await`ing so later turns reuse them in memory. Combine related edits into one atomic `tools.patch` (or `ast_grep` → `{ ast, rewrite, all: true }`): prefer `outline` + `{ symbol }` for whole-declaration replace/delete (never scan for `}` to guess function bounds) and reserve `from`/`to` `line#hash` for local statement blocks.
         - Reserve sequential `tools.bash` outside `Promise.all` for single external CLI / `git` / network / process commands (`description` optional on short calls; overlap slow non-check commands with `run_in_background: true` + `job_output({ wait: true })`). Use parallel `tools.check` for builds, tests, lints, and typechecks; delegate heavy multi-MB/tabular processing to a dedicated script.
       - **`inspect(...)` & context**: Computation inside `run_code` costs zero context tokens; `inspect(...)` is the boundary. Outline unfamiliar large files (>150 lines) or resolve `grep` hits via `outline({ path, atLine })`, filter to compact outputs (`f.formatted`, `{ ok, durationMs }`, or failure diagnostics), and batch everything needed for the current decision. Always `inspect` `content` (and `resourceBase` when needed) after `tools.skill({ name })`. Earn every `run_code` turn with substantive external work; once sources are in context, complete derivations in one uninterrupted thinking pass.
       - **Runtime**: Use absolute `file://` URLs for local `await import(...)`, pass explicit executable paths and `env` (including `PATH`) when spawning child processes directly, and read small config/structured files in full before parsing.
@@ -298,6 +298,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
       #### 2. Single-file `tools.patch` -> `tools.check` -> same-turn failure diagnosis
 
       ```typescript
+      // Prefer { symbol } from outline for whole declarations; reserve from/to for local statement blocks.
       const edited = await tools.patch({
         files: [{
           path: "src/lib.rs",
@@ -374,7 +375,7 @@ Copy and adapt the block below under `- id: dsh-ptc-kit` -> `config:` in your PT
         text: |
           - Route all file inspection to native `tools.glob`/`grep`/`ast_grep`/`outline`/`read` in `Promise.all`, builds/tests/lints to `tools.check`, and single external CLI/`git` calls to sequential `tools.bash` outside `Promise.all`.
           - Open Turn 1 with every independent track in one `Promise.all`, chain discovery into `Promise.all(read)` in the same turn, and keep multi-slice files in top-level `const` bindings for reuse instead of re-reading or spilling full files.
-          - Stay within the requested scope and use `symbol` or `from`/`to` `line#hash` spans for multi-line `tools.patch` edits.
+          - Stay within the requested scope; prefer `outline` + `{ symbol }` for whole-declaration edits and `from`/`to` `line#hash` only for local blocks in `tools.patch`.
       - id: gpt-no-redundant-sandbox-escalation
         model: '^gpt-'
         mode: any

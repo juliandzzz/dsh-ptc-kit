@@ -462,6 +462,72 @@ describe("dsh-ptc-kit plugin", () => {
     expect(readFileSync(join(h.dir, "diff.ts"), "utf8")).toContain("export const a = 10;");
   });
 
+  it("patch atomically rejects edits that introduce new tree-sitter syntax errors unless allowSyntaxErrors is true", async () => {
+    const originalOk = "export function ok(): number {\n  return 1;\n}\n";
+    const originalTarget = 'fn main() {\n    println!("hi");\n}\n';
+    writeFileSync(join(h.dir, "ok.ts"), originalOk);
+    writeFileSync(join(h.dir, "broken.rs"), originalTarget);
+
+    const rs = await h.call<{ lines: Array<{ number: number; ref: string }> }>("read", {
+      path: "broken.rs",
+    });
+    const closeBrace = rs.lines[2]!.ref;
+
+    // Multi-file atomic rejection: ok.ts edit is valid, broken.rs deletes closing brace -> neither file changes.
+    await expect(
+      h.call("patch", {
+        files: [
+          {
+            path: "ok.ts",
+            edits: [
+              { symbol: "ok", lines: ["export function ok(): number {", "  return 2;", "}"] },
+            ],
+          },
+          { path: "broken.rs", edits: [{ from: closeBrace, lines: [] }] },
+        ],
+      }),
+    ).rejects.toThrow(
+      /patch rejected: new tree-sitter syntax errors in broken\.rs \(0 -> 1 errors @ L1; zero files modified\)[\s\S]*> 1\| fn main\(\) \{[\s\S]*allowSyntaxErrors: true/,
+    );
+    expect(readFileSync(join(h.dir, "ok.ts"), "utf8")).toBe(originalOk);
+    expect(readFileSync(join(h.dir, "broken.rs"), "utf8")).toBe(originalTarget);
+
+    // Opt-in escape hatch writes the file and still reports syntaxWarning.
+    const allowed = await h.call<{
+      ok: boolean;
+      files: Array<{ syntaxWarning?: { before: number; after: number; lines: number[] } }>;
+    }>("patch", {
+      allowSyntaxErrors: true,
+      files: [{ path: "broken.rs", edits: [{ from: closeBrace, lines: [] }] }],
+    });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.files[0]?.syntaxWarning).toEqual({ before: 0, after: 1, lines: [1] });
+    expect(readFileSync(join(h.dir, "broken.rs"), "utf8")).toBe(
+      'fn main() {\n    println!("hi");\n',
+    );
+
+    // Editing an already-broken file without increasing syntax error count succeeds without allowSyntaxErrors.
+    const nonIncreasing = await h.call<{ ok: boolean }>("patch", {
+      files: [{ path: "broken.rs", edits: [{ find: "hi", replace: "bye" }] }],
+    });
+    expect(nonIncreasing.ok).toBe(true);
+    expect(readFileSync(join(h.dir, "broken.rs"), "utf8")).toBe(
+      'fn main() {\n    println!("bye");\n',
+    );
+
+    // Repairing the syntax error also succeeds cleanly.
+    const brokenAfter = await h.call<{ lines: Array<{ number: number; ref: string }> }>("read", {
+      path: "broken.rs",
+    });
+    const repaired = await h.call<{ ok: boolean }>("patch", {
+      files: [{ path: "broken.rs", edits: [{ after: brokenAfter.lines[1]!.ref, lines: ["}"] }] }],
+    });
+    expect(repaired.ok).toBe(true);
+    expect(readFileSync(join(h.dir, "broken.rs"), "utf8")).toBe(
+      'fn main() {\n    println!("bye");\n}\n',
+    );
+  });
+
   it("create_file, move_file, and delete_file cover the full UTF-8 file lifecycle safely", async () => {
     const createTool = h.tools.get("create_file")!;
     const moveTool = h.tools.get("move_file")!;

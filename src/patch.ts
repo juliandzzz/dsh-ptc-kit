@@ -4,7 +4,7 @@ import type { FsInfo, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
 import { ToolArgsError, defineTool } from "@deepseek-ai/dsh-tools";
 import type { DiffResultView, FileDiff, GenericCallView, ToolResult } from "@deepseek-ai/dsh-tools";
 import type { CallEnvironment } from "./environment.js";
-import { runKit } from "./kit.js";
+import { runKit, splitLines } from "./kit.js";
 import { PATCH_DIFF_META_MAX_BYTES, computeBoundedHunkDiffs, diffsFromMeta } from "./patch-diff.js";
 import { PatchSandboxController } from "./sandbox.js";
 import type { FsEscalationArgs } from "./sandbox.js";
@@ -33,6 +33,7 @@ interface FileEditsSpec {
 
 interface PatchArgs extends FsEscalationArgs {
   files: FileEditsSpec[];
+  allowSyntaxErrors?: boolean;
 }
 
 interface KitEditSummary {
@@ -129,7 +130,8 @@ const PATCH_OP_SCHEMA = {
     {
       type: "object" as const,
       additionalProperties: false,
-      description: "Replace or delete (lines: []) a verified 1-based inclusive line#hash span.",
+      description:
+        "Replace or delete (lines: []) a verified 1-based inclusive line#hash span (use for local blocks; prefer { symbol } from outline for whole declarations).",
       properties: {
         from: {
           type: "string" as const,
@@ -256,7 +258,7 @@ export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
     defineTool({
       name: "patch",
       description:
-        "Atomically verify and apply edits to one or more existing UTF-8 text files. Supports symbol replace/insert (from outline), verified line#hash replace/insert (from read/grep/ast_grep), literal or symbol-scoped find/replace, and tree-sitter AST pattern rewrites ({ ast, rewrite }). All files and ops are verified before any file is written; hash mismatches report drift hints and closest lines.",
+        "Atomically verify and apply edits to one or more existing UTF-8 text files. Prefer { symbol } (from outline) for whole-declaration replace/delete, { from, to } line#hash (from read/grep/ast_grep) for local blocks, before/after for insertions, literal or symbol-scoped find/replace, and tree-sitter AST rewrites ({ ast, rewrite }). All files and ops are verified before any file is written; hash mismatches report drift hints and closest lines, and edits that introduce new tree-sitter syntax errors are rejected atomically unless allowSyntaxErrors: true.",
       parameters: {
         files: {
           type: "array",
@@ -271,11 +273,16 @@ export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
                 type: "array",
                 required: true,
                 description:
-                  "Non-overlapping edits for this file (merge adjacent ranges; prefer symbol or line#hash refs, and use before/after to insert without rewriting surrounding lines).",
+                  "Non-overlapping edits for this file (merge adjacent ranges; prefer { symbol } from outline for whole declarations, from/to line#hash for local blocks, and before/after for insertions).",
                 items: PATCH_OP_SCHEMA,
               },
             },
           },
+        },
+        allowSyntaxErrors: {
+          type: "boolean",
+          description:
+            "Allow writing files even when the edit introduces new tree-sitter syntax errors (default false). Use only for intentional partial edits or tree-sitter grammar limitations.",
         },
         ...sandbox.schemaFields(),
       },
@@ -438,6 +445,15 @@ export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
         });
         if (!staged.ok) {
           throw new Error(staged.error ?? "patch preflight failed");
+        }
+        if (args.allowSyntaxErrors !== true) {
+          const syntaxFailures = staged.files.filter(
+            (f): f is KitFileStageSummary & { syntaxWarning: KitSyntaxWarning } =>
+              f.syntaxWarning !== undefined,
+          );
+          if (syntaxFailures.length > 0) {
+            throw new Error(formatSyntaxErrorRejection(syntaxFailures));
+          }
         }
 
         const byPath = new Map(loaded.map((item) => [item.spec.path, item]));
@@ -602,4 +618,75 @@ function normalizeFileSpecs(args: PatchArgs): FileEditsSpec[] {
     seen.add(entry.path);
   }
   return args.files;
+}
+
+const SYNTAX_PREVIEW_FILES = 3;
+const SYNTAX_PREVIEW_TARGETS = 2;
+const SYNTAX_PREVIEW_CONTEXT = 2;
+const SYNTAX_PREVIEW_MAX_CHARS = 120;
+
+function formatStagedSnippet(afterContent: string, errorLines: readonly number[]): string[] {
+  const lines = splitLines(afterContent);
+  if (lines.length === 0 || errorLines.length === 0) return [];
+  const targets = errorLines.slice(0, SYNTAX_PREVIEW_TARGETS);
+  const targetSet = new Set(targets);
+  const windows: Array<[number, number]> = [];
+  for (const line of targets) {
+    const start = Math.max(1, line - SYNTAX_PREVIEW_CONTEXT);
+    const end = Math.min(lines.length, line + SYNTAX_PREVIEW_CONTEXT);
+    const prev = windows[windows.length - 1];
+    if (prev !== undefined && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      windows.push([start, end]);
+    }
+  }
+  const out: string[] = [];
+  const width = String(windows[windows.length - 1]?.[1] ?? 1).length;
+  for (let w = 0; w < windows.length; w++) {
+    if (w > 0) out.push("  ...");
+    const [start, end] = windows[w]!;
+    for (let n = start; n <= end; n++) {
+      const raw = lines[n - 1] ?? "";
+      const text =
+        raw.length > SYNTAX_PREVIEW_MAX_CHARS
+          ? `${raw.slice(0, SYNTAX_PREVIEW_MAX_CHARS)}...`
+          : raw;
+      const marker = targetSet.has(n) ? ">" : " ";
+      out.push(`  ${marker} ${String(n).padStart(width)}| ${text}`);
+    }
+  }
+  return out;
+}
+
+function formatSyntaxErrorRejection(
+  failures: ReadonlyArray<KitFileStageSummary & { syntaxWarning: KitSyntaxWarning }>,
+): string {
+  const lines: string[] = [];
+  if (failures.length === 1) {
+    const f = failures[0]!;
+    const w = f.syntaxWarning;
+    lines.push(
+      `patch rejected: new tree-sitter syntax errors in ${f.path} (${w.before} -> ${w.after} errors @ L${w.lines.join(", ")}; zero files modified):`,
+    );
+    if (f.afterContent !== undefined) {
+      lines.push(...formatStagedSnippet(f.afterContent, w.lines));
+    }
+  } else {
+    lines.push(
+      `patch rejected: new tree-sitter syntax errors in ${failures.length} files (zero files modified):`,
+    );
+    for (let i = 0; i < failures.length; i++) {
+      const f = failures[i]!;
+      const w = f.syntaxWarning;
+      lines.push(`- ${f.path}: ${w.before} -> ${w.after} errors @ L${w.lines.join(", ")}`);
+      if (i < SYNTAX_PREVIEW_FILES && f.afterContent !== undefined) {
+        lines.push(...formatStagedSnippet(f.afterContent, w.lines));
+      }
+    }
+  }
+  lines.push(
+    "Fix the edit (prefer outline + { symbol } for whole-declaration edits) or retry with allowSyntaxErrors: true if intentional or a tree-sitter grammar limitation.",
+  );
+  return lines.join("\n");
 }
