@@ -13,8 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FsTargetKey, FsVersion } from "@deepseek-ai/dsh-fs";
-import type { FsInfo, FsObservation, FsTarget, FsWriteIntent } from "@deepseek-ai/dsh-fs";
+import { FsError, FsTargetKey, FsVersion, isFsCreateMode } from "@deepseek-ai/dsh-fs";
+import type { FsInfo, FsObservation, FsTarget, FsWriteOptions } from "@deepseek-ai/dsh-fs";
 import type { ShellExecRequest, ShellExecSpec, ShellRunResult } from "@deepseek-ai/dsh-shell";
 import type { ToolDefinition, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { Config, apply, applyPromptGuidance, lineHash } from "../src/index.js";
@@ -86,7 +86,10 @@ function createHarness(hostBacked = true): Harness {
         return undefined;
       }
     },
-    async writeText(target: FsTarget, content: string, _expected?: FsWriteIntent) {
+    async writeText(target: FsTarget, content: string, options: FsWriteOptions) {
+      if (!isFsCreateMode(options?.createMode)) {
+        throw new FsError("writeText requires a valid createMode", "FS_INVALID_ARGUMENT");
+      }
       const abs = String(target.targetKey);
       let before: string | null = null;
       try {

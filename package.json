@@ -32,14 +32,14 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.1"
+    "dsh": ">=0.4.1-alpha.1"
   },
   "dependencies": {
     "zod": "4.6.6"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
-    "@deepseek-ai/dsh-fs": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-fs": ">=0.4.1-alpha.1",
     "@deepseek-ai/dsh-fs-exec-host": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-sandbox": ">=0.3.0-rc.1",

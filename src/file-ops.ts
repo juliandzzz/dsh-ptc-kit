@@ -129,7 +129,7 @@ export function applyCreateFileTool(ctx: Context, env: CallEnvironment): void {
         const written = await files.fs.writeText(
           target,
           content,
-          intent,
+          { createMode: 0o644, expected: intent },
           exec.signal,
           sandboxPolicy,
         );

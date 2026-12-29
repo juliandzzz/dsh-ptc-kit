@@ -452,7 +452,7 @@ export function applyPatchTool(ctx: Context, env: CallEnvironment): void {
             const written = await files.fs.writeText(
               item.target,
               summary.afterContent,
-              item.intent,
+              { createMode: 0o644, expected: item.intent },
               exec.signal,
               sandboxPolicy,
             );
